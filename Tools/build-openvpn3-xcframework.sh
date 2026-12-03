@@ -12,11 +12,11 @@
 # OpenSSL is built from verified source by build-openssl.sh.
 set -euo pipefail
 
-PIN=cd2487bcde7c43130582344d9c512cb7842226f6   # openvpn3 revision (core 3.12) — bump deliberately
+PIN=662d07ea8d5b52103ff9d02c084fdd60892bb363   # openvpn3 revision (core 3.12) — bump deliberately
 # Keep IDENTICAL across all three engine scripts (see build-openconnect for why:
 # three statically-bundled OpenSSL copies land in one binary; version skew between
 # them is a linker/ABI hazard). Bump all three together.
-OPENSSL_PIN="4.1.0"
+OPENSSL_PIN="4.1.1"
 # The other four Homebrew inputs are compiled INTO the shipped engine too (asio,
 # fmt and xxhash header-only, lz4 as a static archive), so a `brew upgrade`
 # between two rebuilds changed the shipped binary and nothing said so. They are
@@ -29,7 +29,7 @@ ARCH=arm64
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$REPO/build/openvpn3-src"
-BUILD="$REPO/build/engine"
+BUILD="$REPO/build/openvpn3-engine"
 VENDOR="$REPO/Vendor"
 
 echo "==> Homebrew deps"

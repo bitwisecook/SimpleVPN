@@ -6,7 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"github.com/pion/stun"
+	"github.com/pion/stun/v3"
 	"github.com/tailscale/wireguard-go/conn"
 	"net"
 	"testing"

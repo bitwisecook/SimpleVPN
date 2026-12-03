@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/stun"
+	"github.com/pion/stun/v3"
 )
 
 // loopbackUDP listens on an IPv4 loopback UDP socket and closes it via

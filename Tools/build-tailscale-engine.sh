@@ -26,7 +26,7 @@ set -euo pipefail
 # Pin exactly, never float — bump deliberately (must match go.mod). Even minor
 # versions are Tailscale's stable releases.
 TS_MODULE="tailscale.com"
-TS_VERSION="v1.104.7"
+TS_VERSION="v1.106.3"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$REPO/Vendor/tailscale-engine/src"

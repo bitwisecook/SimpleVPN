@@ -31,7 +31,7 @@ PIN=0.12.2                # libssh release — bump deliberately (update SHA256 
 # the build must stop rather than compile it.
 TARBALL_SHA256="49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f"
 # Keep IDENTICAL across all three engine scripts (see build-openconnect for why).
-OPENSSL_PIN="4.1.0"
+OPENSSL_PIN="4.1.1"
 # Homebrew formulae compiled INTO this engine — same policy as OPENSSL_PIN and
 # build-openvpn3-xcframework.sh's BREW_PINS: a `brew upgrade` between two rebuilds
 # must not change the shipped binary quietly.
@@ -39,8 +39,8 @@ BREW_PINS="libfido2=1.17.0"
 # libcbor is a libfido2 dependency and Homebrew ships it dylib-only, so it is built
 # STATIC from source here. Pinned by tag AND by the tarball's SHA-256, exactly like
 # the libssh tarball above — the hash is the pin.
-CBOR_PIN="v0.15.0"
-CBOR_TARBALL_SHA256="c94145d3c22e67cff9a3325dc036b4545a49a42231553995be4947d52cf2ef57"
+CBOR_PIN="v0.15.1"
+CBOR_TARBALL_SHA256="c91d9ecbb5c85a019a0529350e5fc6c9b93375f39ae16b337059ca4fa520bc53"
 MIN=26.0
 ARCH=arm64
 

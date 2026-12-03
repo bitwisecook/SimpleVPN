@@ -246,8 +246,8 @@ jobs:
             export PATH="$rustup_bin:$PATH"
             echo "$rustup_bin" >> "$GITHUB_PATH"
           fi
-          rustup toolchain install 1.100.0 --profile minimal --component clippy --target aarch64-apple-darwin
-          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --target aarch64-apple-darwin
+          echo 'RUSTUP_TOOLCHAIN=1.100.1' >> "$GITHUB_ENV"
       # Validate Rust and its tagged Go consumers before loading signing credentials.
       - name: Build and test native routing engines
         run: |

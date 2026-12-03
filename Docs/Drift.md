@@ -301,15 +301,15 @@ Update Tailscale, WireGuard, and these adapters together.
 
 gVisor updates resolve **`@go`**, not `@latest`: upstream's default branch
 requires Bazel and lacks the source layout needed by standard Go tooling. The
-2026-11-23 Go-branch revision (`83df8eae069e`) is pinned in both modules and the
+2026-12-03 Go-branch revision (`48794468a971`) is pinned in both modules and the
 proxy build script.
 
-OpenSSL 4.1.0 is built once from its SHA-256-verified upstream source with a macOS
+OpenSSL 4.1.1 is built once from its SHA-256-verified upstream source with a macOS
 26 deployment target (`Tools/build-openssl.sh`). All three engines consume this
 repository-local installation. The CI installer uses the same script, avoiding
 Homebrew formula snapshots and host-only deployment targets. The native engine
 cache keys include this script. Other native inputs remain at their current
-upstream releases (OpenConnect 9.21, libssh 0.12.2, libfido2 1.17.0, libcbor 0.15.0,
+upstream releases (OpenConnect 9.21, libssh 0.12.2, libfido2 1.17.0, libcbor 0.15.1,
 Asio 1.38.2, fmt 12.2.1, xxHash 0.8.4, LZ4 1.11.1).
 
 **Dependency refresh (2026-11-02):** all three native engines now share OpenSSL
@@ -368,6 +368,17 @@ the OpenSSH reverse-forwarding test against a loopback SSH server. The
 signed macOS unit run passed 3,060 tests and skipped 23. Its one failure
 was the existing password authentication picker in `NativeVPNView.swift`,
 which `SettingAlignmentTests.everySettingRowsPickerIsRightAligned()` flags.
+
+**Dependency refresh (2026-12-03):** The Go engines share gVisor’s Go branch
+at `48794468a971`. Tailscale 1.106.3 uses its WireGuard revision
+`a8c4fbf26d6c`. The underlay patch applies to this release and Teleport
+uses Pion STUN 3.1.7. The 1Password helper uses SDK 0.5.0. The three Go
+module graphs were updated and tidied. OpenVPN core 3.12 advances to
+`662d07ea8d5b52103ff9d02c084fdd60892bb363` and builds in its own directory,
+leaving the patched Tailscale source cache intact. The Swift package uses
+SwiftNIO 2.105.3. The vendored SOCKS sources and notices match SwiftNIO
+Extras 1.35.4. Release CI uses Rust 1.100.1 and RoutingLSP’s locked crates
+already resolve to the latest versions compatible with its Rust 1.85 minimum.
 
 **Verdict: KEEP SEPARATE — each engine builds independently, with coordinated
 pins.** Verify all engine archives whenever a shared dependency changes.

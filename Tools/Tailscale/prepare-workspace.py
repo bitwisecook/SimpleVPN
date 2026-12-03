@@ -12,7 +12,7 @@ import tempfile
 out = Path(sys.argv[1]).resolve()
 patch = Path(__file__).with_name("member-underlay.patch")
 module = json.loads(subprocess.check_output(["go", "mod", "download", "-json", "tailscale.com"], env={**os.environ, "GOWORK": "off"}))
-if module.get("Version") != "v1.104.7" or not module.get("Dir"):
+if module.get("Version") != "v1.106.3" or not module.get("Dir"):
     sys.exit("The Tailscale underlay patch requires a review against the selected module.")
 source = Path(module["Dir"])
 files = ["net/netmon/netmon.go", "net/netns/netns.go", "net/netns/netns_darwin.go"]

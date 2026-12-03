@@ -21,7 +21,7 @@ export CGO_LDFLAGS="-mmacosx-version-min=26.0 ${CGO_LDFLAGS:-}"
 
 # Pin exactly, never float — bump deliberately (must match go.mod).
 SDK_MODULE="github.com/1password/onepassword-sdk-go"
-SDK_VERSION="v0.4.1"
+SDK_VERSION="v0.5.0"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$REPO/Vendor/onepassword-native/src"
