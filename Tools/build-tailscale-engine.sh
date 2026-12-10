@@ -5,7 +5,7 @@
 # a static C archive for the packet-tunnel system extension — SimpleVPN's
 # Tailscale / Headscale VPN kind runs IN-PROCESS, not by driving the tailscaled
 # daemon. Compiles the cgo shim in Vendor/tailscale-engine/src
-# (-buildmode=c-archive, darwin/arm64) and installs
+# (-buildmode=c-archive, darwin) and installs
 # Vendor/tailscale-engine/libtsengine.a. The Swift-facing header is the
 # hand-written, stable Vendor/tailscale-engine/include/tsengine.h — the
 # cgo-generated header is kept alongside it as libtsengine.h for reference and
@@ -33,12 +33,14 @@ SRC="$REPO/Vendor/tailscale-engine/src"
 OUT="$REPO/Vendor/tailscale-engine"
 INCLUDE="$OUT/include"
 
-source "$REPO/Tools/routing-native-env.sh"
+source "$REPO/Tools/lib/macos-architectures.sh"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 cd "$SRC"
 TS_WORKSPACE="$(python3 "$REPO/Tools/Tailscale/prepare-workspace.py" "$REPO/build/engine/tailscale-source")"
 
-build_archive() {
+build_archive() (
   local directory="$1"
+  source "$REPO/Tools/routing-native-env.sh" "$2"
   mkdir -p "$directory"
   GOWORK="$TS_WORKSPACE" go build -tags routing_rust -trimpath -buildmode=c-archive -o "$directory/libtsengine.a" .
   # The Go c-archive leaves its Rust references for the final Darwin linker.
@@ -50,23 +52,40 @@ build_archive() {
       return 1
     fi
   done
-  if ! cmp -s "$ROUTING_RUST_ARCHIVE" "$directory/libsimplevpn_routing_core.a"; then
-    cp "$ROUTING_RUST_ARCHIVE" "$directory/libsimplevpn_routing_core.a"
-  fi
-}
+  cp "$ROUTING_RUST_ARCHIVE" "$directory/libsimplevpn_routing_core.a"
+)
+
+build_archives() (
+  local directory="$1" architecture staging
+  local archives=() routing_archives=()
+  mkdir -p "$directory"
+  staging="$(mktemp -d "$directory/.tailscale.XXXXXX")"
+  trap 'rm -rf "$staging"' EXIT
+  for architecture in ${ARCHS:-arm64 x86_64}; do
+    build_archive "$staging/$architecture" "$architecture"
+    archives+=("$staging/$architecture/libtsengine.a")
+    routing_archives+=("$staging/$architecture/libsimplevpn_routing_core.a")
+  done
+  merge_macos_slices "$directory/libtsengine.a" "${archives[@]}"
+  merge_macos_slices "$directory/libsimplevpn_routing_core.a" "${routing_archives[@]}"
+  cp "${archives[0]%.a}.h" "$directory/libtsengine.h"
+)
 
 # Ordinary Xcode builds use the same archive recipe without running the release suite.
 if [[ "${1:-}" == --archive-only && $# == 2 ]]; then
-  build_archive "$2"
+  build_archives "$2"
   exit 0
 fi
 if [[ $# != 0 ]]; then echo "usage: $0 [--archive-only OUTPUT_DIRECTORY]" >&2; exit 2; fi
 
+# Tests execute on the build host. Each shipping slice is built afterward.
+(
+source "$REPO/Tools/routing-native-env.sh" "$(uname -m)"
 cargo clippy --workspace --manifest-path "$REPO/Vendor/routing-core/Cargo.toml" --target-dir "$ROUTING_CARGO_DIR" \
-  --target aarch64-apple-darwin --all-targets --all-features --locked --offline --release -- -D warnings
+  --target "$macos_rust_target" --all-targets --all-features --locked --offline --release -- -D warnings
 
 cargo test --workspace --manifest-path "$REPO/Vendor/routing-core/Cargo.toml" --target-dir "$ROUTING_CARGO_DIR" \
-  --target aarch64-apple-darwin --locked --offline --release
+  --target "$macos_rust_target" --locked --offline --release
 
 # go.mod is the source of truth for the pin; fail loudly if it drifts from the
 # version this script declares (both must be bumped together).
@@ -123,11 +142,13 @@ else
   exit 1
 fi
 
+)
+
 # c-archive: Go runtime + Tailscale stack + the proxy-tunnel engine + shim in one
 # .a. The generated header lands next to the archive; rename it to libtsengine.h
 # (reference only — Swift includes the stable include/tsengine.h + pxengine.h).
 mkdir -p "$INCLUDE"
-build_archive "$OUT"
+build_archives "$OUT"
 mv "$OUT/libtsengine.h" "$INCLUDE/libtsengine.h"
 
 # The stable headers must declare exactly what the archive exports — BOTH engines
@@ -175,7 +196,7 @@ done
 # Verify the same ARC wrapper used by the NE packet pumps. No tunnel is started.
 probe="$(mktemp "${TMPDIR:-/tmp}/simplevpn-packet-policy.XXXXXXXX")"
 trap 'rm -f "$probe"' EXIT
-xcrun clang++ -std=c++20 -O2 -fobjc-arc -arch arm64 -I"$REPO/PacketTunnel/Bridges" -I"$INCLUDE" \
+xcrun clang++ -std=c++20 -O2 -fobjc-arc -arch "$(uname -m)" -mmacosx-version-min=26.0 -I"$REPO/PacketTunnel/Bridges" -I"$INCLUDE" \
   "$REPO/Tools/PacketPolicyProbe.mm" "$REPO/PacketTunnel/Bridges/SVPPacketPolicy.mm" -L"$OUT" \
   -ltsengine -lsimplevpn_routing_core -framework Foundation -framework CoreFoundation \
   -framework Security -framework SystemConfiguration -framework IOKit -lresolv -o "$probe"

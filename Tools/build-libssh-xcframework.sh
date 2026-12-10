@@ -2,7 +2,7 @@
 # Copyright 2026 James Deucker (bitwisecook)
 # SPDX-License-Identifier: GPL-3.0-only
 # Build SSHEngine.xcframework — libssh (OpenSSL crypto backend) statically linked
-# for arm64 macOS — so SSH tunnels (SOCKS / port-forwards / net-tunnel) run in-process
+# for macOS — so SSH tunnels (SOCKS / port-forwards / net-tunnel) run in-process
 # instead of shelling out to /usr/bin/ssh. (Replaced libssh2 in a straight cutover:
 # libssh brings GSSAPI sign-in, post-quantum kex and a maintained known-hosts API.)
 #
@@ -10,7 +10,7 @@
 #   Vendor/SSHEngine.xcframework   — link into the SSH engine
 #   Vendor/libssh-include/         — libssh public headers for the bridge
 #
-# Homebrew deps (auto-installed): cmake libfido2. OpenSSL is built by build-openssl.sh.
+# Homebrew deps (auto-installed): cmake pkgconf. OpenSSL is built by build-openssl.sh.
 # zlib is a system library
 # (-lz); GSSAPI comes from the macOS SDK (MIT-shim headers + libgssapi_krb5.tbd → GSS
 # framework), so the app links -lgssapi_krb5 — see project.yml.
@@ -18,10 +18,8 @@
 # FIDO2 (hardware security keys as KEY FILES): WITH_FIDO2=ON compiles pki_sk.c +
 # sk_usbhid.c, which is what makes an `sk-ssh-ed25519@openssh.com` /
 # `sk-ecdsa-sha2-nistp256@openssh.com` private-key FILE usable. Without it only
-# agent-held security keys work (the agent does the touch). It needs libfido2
-# (Homebrew, static `libfido2.a`) and libcbor — Homebrew ships libcbor dylib-only,
-# so a STATIC libcbor is built from source here and merged into the archive the same
-# way OpenSSL is. The app/extension must link IOKit + CoreFoundation for the USB HID
+# agent-held security keys work (the agent does the touch). We build libfido2
+# and libcbor statically from verified source and merge them with OpenSSL. The app/extension must link IOKit + CoreFoundation for the USB HID
 # transport (see project.yml).
 set -euo pipefail
 
@@ -32,64 +30,52 @@ PIN=0.12.2                # libssh release — bump deliberately (update SHA256 
 TARBALL_SHA256="49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f"
 # Keep IDENTICAL across all three engine scripts (see build-openconnect for why).
 OPENSSL_PIN="4.1.1"
-# Homebrew formulae compiled INTO this engine — same policy as OPENSSL_PIN and
-# build-openvpn3-xcframework.sh's BREW_PINS: a `brew upgrade` between two rebuilds
-# must not change the shipped binary quietly.
-BREW_PINS="libfido2=1.17.0"
+# libfido2 is statically linked into this engine.
+FIDO2_PIN="1.17.0"
+FIDO2_TARBALL_SHA256="ace062d14a482ff9325410ff63d06c8b5fe87e79ebc18dda07add2bc0188c77f"
 # libcbor is a libfido2 dependency and Homebrew ships it dylib-only, so it is built
 # STATIC from source here. Pinned by tag AND by the tarball's SHA-256, exactly like
 # the libssh tarball above — the hash is the pin.
 CBOR_PIN="v0.15.1"
 CBOR_TARBALL_SHA256="c91d9ecbb5c85a019a0529350e5fc6c9b93375f39ae16b337059ca4fa520bc53"
 MIN=26.0
-ARCH=arm64
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$REPO/build/libssh-src"
-BUILD="$REPO/build/libssh"
 VENDOR="$REPO/Vendor"
+source "$REPO/Tools/lib/macos-architectures.sh"
+if [[ $# == 0 ]]; then
+  slices=()
+  for architecture in ${ARCHS:-arm64 x86_64}; do
+    "$0" "$architecture"
+    slices+=("$REPO/build/libssh-$architecture/libSSHEngine.a")
+  done
+  package_macos_engine SSHEngine "$VENDOR/SSHEngine.xcframework" "${slices[@]}"
+  exit 0
+fi
+select_macos_arch "$1"
+ARCH="$macos_arch"
+BUILD="$REPO/build/libssh-$ARCH"
 TARBALL="$REPO/build/libssh-$PIN.tar.xz"
-CBOR_WORK="$REPO/build/libcbor-src"
-CBOR_BUILD="$REPO/build/libcbor"
+CBOR_WORK="$REPO/build/libcbor-src-$ARCH"
+CBOR_BUILD="$REPO/build/libcbor-$ARCH"
 CBOR_TARBALL="$REPO/build/libcbor-$CBOR_PIN.tar.gz"
 
 echo "==> Homebrew deps"
-for f in cmake libfido2; do brew list "$f" >/dev/null 2>&1 || brew install "$f"; done
+for f in cmake pkgconf; do brew list "$f" >/dev/null 2>&1 || brew install "$f"; done
 # Use deployment-compatible static libraries on hosts with newer Homebrew bottles.
-O3="${OPENSSL_ROOT_DIR:-$REPO/build/pinned-openssl}"
+O3="${OPENSSL_ROOT_DIR:-$REPO/build/pinned-openssl-$ARCH}"
 if [ -z "${OPENSSL_ROOT_DIR:-}" ]; then
-  "$REPO/Tools/build-openssl.sh"
+  "$REPO/Tools/build-openssl.sh" "$ARCH"
 fi
-FIDO2="${LIBFIDO2_ROOT_DIR:-$(brew --prefix libfido2)}"
+FIDO2="${LIBFIDO2_ROOT_DIR:-$REPO/build/pinned-libfido2-$ARCH}"
 
-have_ssl=""
-if [ -x "$O3/bin/openssl" ]; then
-  have_ssl="$("$O3/bin/openssl" version 2>/dev/null | awk '{print $2}')"
-fi
+have_ssl="$(awk -F'"' '/OPENSSL_VERSION_STR / {print $2; exit}' "$O3/include/openssl/opensslv.h")"
 if [ "$have_ssl" != "$OPENSSL_PIN" ]; then
   echo "FATAL: OpenSSL is ${have_ssl:-missing} but the pin is $OPENSSL_PIN."
   echo "       Run Tools/build-openssl.sh, then rebuild all three engines."
   exit 1
 fi
-
-for spec in $BREW_PINS; do
-  f="${spec%%=*}"; want="${spec#*=}"
-  have="$(awk '/^Version:/ {print $2; exit}' "$FIDO2/lib/pkgconfig/$f.pc")"
-  if [ "$have" != "$want" ]; then
-    echo "FATAL: $f is ${have:-not installed} but the pin is $want."
-    echo "       Align Homebrew (brew install/switch $f) or bump BREW_PINS in this script"
-    echo "       and rebuild the engine — this input is compiled into the shipped binary."
-    exit 1
-  fi
-done
-
-# Homebrew's libfido2 must be the STATIC archive: a dylib would need the hardened
-# runtime relaxed and a copied library at install time, which this engine's whole
-# static-linking design exists to avoid.
-[ -f "$FIDO2/lib/libfido2.a" ] || {
-  echo "FATAL: $FIDO2/lib/libfido2.a not found — Homebrew's libfido2 must ship the"
-  echo "       static archive (it does as of 1.17.0). A dylib-only libfido2 can't be"
-  echo "       merged into SSHEngine.xcframework."; exit 1; }
 
 echo "==> libcbor @ $CBOR_PIN (static, from source — Homebrew is dylib-only)"
 mkdir -p "$REPO/build"
@@ -109,6 +95,7 @@ cmake -S "$CBOR_WORK" -B "$CBOR_BUILD" \
   -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$CBOR_BUILD/install" \
   -DBUILD_SHARED_LIBS=OFF \
   -DWITH_TESTS=OFF \
   -DWITH_EXAMPLES=OFF \
@@ -119,6 +106,52 @@ cmake -S "$CBOR_WORK" -B "$CBOR_BUILD" \
 cmake --build "$CBOR_BUILD" --config Release -j"$(sysctl -n hw.ncpu)" >/dev/null
 CBOR_LIB="$CBOR_BUILD/src/libcbor.a"
 [ -f "$CBOR_LIB" ] || { echo "FATAL: static libcbor.a not produced"; exit 1; }
+
+if [[ -z "${LIBFIDO2_ROOT_DIR:-}" ]]; then
+  FIDO2_TARBALL="$REPO/build/libfido2-$FIDO2_PIN.tar.gz"
+  if [[ ! -f "$FIDO2_TARBALL" ]]; then
+    curl -fsSL -o "$FIDO2_TARBALL.tmp" "https://github.com/Yubico/libfido2/archive/refs/tags/$FIDO2_PIN.tar.gz"
+    mv "$FIDO2_TARBALL.tmp" "$FIDO2_TARBALL"
+  fi
+  echo "$FIDO2_TARBALL_SHA256  $FIDO2_TARBALL" | shasum -a 256 -c -
+  FIDO2_WORK="$REPO/build/libfido2-src-$ARCH"
+  FIDO2_BUILD="$REPO/build/libfido2-$ARCH"
+  rm -rf "$FIDO2_WORK" "$FIDO2_BUILD"
+  mkdir -p "$FIDO2_WORK" "$FIDO2_BUILD/pkgconfig"
+  tar -xf "$FIDO2_TARBALL" -C "$FIDO2_WORK" --strip-components=1
+  # libfido2 discovers all three dependencies through pkg-config. Use the SDK's
+  # zlib via -lz, leaving the Homebrew library search paths out of this build.
+  cat > "$FIDO2_BUILD/pkgconfig/zlib.pc" <<'PKGCONFIG'
+Name: zlib
+Description: macOS system zlib
+Version: 1.2.12
+Libs: -lz
+PKGCONFIG
+  CBOR_PREFIX="$CBOR_BUILD/install"
+  cmake --install "$CBOR_BUILD" >/dev/null
+  PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$FIDO2_BUILD/pkgconfig:$CBOR_PREFIX/lib/pkgconfig:$O3/lib/pkgconfig" \
+    cmake -S "$FIDO2_WORK" -B "$FIDO2_BUILD" \
+      -DCMAKE_OSX_ARCHITECTURES="$ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN" \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$FIDO2" -DPKG_CONFIG_USE_CMAKE_PREFIX_PATH=FALSE \
+      -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF -DBUILD_TOOLS=OFF \
+      -DBUILD_EXAMPLES=OFF -DBUILD_MANPAGES=OFF
+  cmake --build "$FIDO2_BUILD" --config Release -j "$(sysctl -n hw.ncpu || echo 8)"
+  cmake --install "$FIDO2_BUILD"
+fi
+
+have_fido2="$(awk '/^Version:/ {print $2; exit}' "$FIDO2/lib/pkgconfig/libfido2.pc")"
+if [[ "$have_fido2" != "$FIDO2_PIN" ]]; then
+  echo "FATAL: libfido2 is ${have_fido2:-missing} at $FIDO2 but the pin is $FIDO2_PIN."
+  exit 1
+fi
+
+# libfido2 must be the static archive: a dylib would need the hardened
+# runtime relaxed and a copied library at install time, which this engine's whole
+# static-linking design exists to avoid.
+[ -f "$FIDO2/lib/libfido2.a" ] || {
+  echo "FATAL: $FIDO2/lib/libfido2.a not found — libfido2 must provide a"
+  echo "       static archive. A dylib-only libfido2 can't be"
+  echo "       merged into SSHEngine.xcframework."; exit 1; }
 
 echo "==> libssh @ $PIN (pinned tarball)"
 mkdir -p "$REPO/build"
@@ -134,6 +167,7 @@ if [ "$have_sha" != "$TARBALL_SHA256" ]; then
 fi
 rm -rf "$WORK"; mkdir -p "$WORK"
 tar -xf "$TARBALL" -C "$WORK" --strip-components=1
+
 
 # tun@openssh.com channel-open: OpenSSH's net-tunnel (-w) channel type. libssh has
 # no public API for arbitrary channel types (its channel_open() is static), so a
@@ -264,7 +298,7 @@ fi
 # sk- key file at all — the exact gap this option exists to close.
 if ! grep -q "With libfido2 (internal usb-hid support): ON" "$BUILD.cmake.log"; then
   echo "FATAL: cmake did not find libfido2, so sk-ssh-ed25519 / sk-ecdsa key FILES"
-  echo "       would not work (agent-held keys still would). Expected the Homebrew"
+  echo "       would not work (agent-held keys still would). Expected the"
   echo "       static archive at $FIDO2/lib/libfido2.a with headers in $FIDO2/include."
   exit 1
 fi
@@ -322,10 +356,6 @@ if grep -c '_libssh2_session_init_ex' "$NM" >/dev/null 2>&1; then
 fi
 rm -f "$NM"
 
-echo "==> package xcframework"
-mkdir -p "$VENDOR"; rm -rf "$VENDOR/SSHEngine.xcframework"
-xcodebuild -create-xcframework -library "$BUILD/libSSHEngine.a" -output "$VENDOR/SSHEngine.xcframework"
-
 echo "==> vendor headers (public API only; the bridge imports <libssh/libssh.h>)"
 rm -rf "$VENDOR/libssh-include"; mkdir -p "$VENDOR/libssh-include/libssh"
 cp "$WORK/include/libssh/libssh.h" "$WORK/include/libssh/callbacks.h" \
@@ -335,5 +365,5 @@ find "$BUILD" -name 'libssh_version.h' -exec cp {} "$VENDOR/libssh-include/libss
 [ -f "$VENDOR/libssh-include/libssh/libssh_version.h" ] || {
   echo "FATAL: generated libssh_version.h not found"; exit 1; }
 
-echo "==> done: $VENDOR/SSHEngine.xcframework"
+echo "==> built $ARCH libSSHEngine.a"
 echo "    (link also -lz, -lgssapi_krb5, and IOKit + CoreFoundation for libfido2's USB HID)"

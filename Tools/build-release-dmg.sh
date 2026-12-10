@@ -106,6 +106,7 @@ echo "==> re-sign Sparkle nested executables (notary requires our Developer ID +
 "$REPO/Tools/resign-sparkle.sh" "$APP"
 "$REPO/Tools/verify-source-identity.sh" "$APP"
 "$REPO/Tools/verify-routing-runtime.sh" "$APP"
+"$REPO/Tools/verify-macos-compatibility.sh" "$APP"
 
 echo "==> verify not debuggable (no get-task-allow)"
 if codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q "get-task-allow"; then
@@ -149,7 +150,7 @@ xcrun stapler staple "$APP"
 
 # --- DMG (stages the now-stapled app) --------------------------------------
 "$REPO/Tools/make-dmg.sh" "$APP" "$VERSION"
-DMG="$REPO/build/dist/SimpleVPN-${VERSION}-arm64.dmg"
+DMG="$REPO/build/dist/SimpleVPN-${VERSION}-universal.dmg"
 
 # --- Pass 2: notarize + staple the DMG --------------------------------------
 echo "==> submit DMG to notary (pass 2 of 2)"

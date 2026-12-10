@@ -13,10 +13,13 @@ Two build paths exist and serve different purposes:
   too, and stops (does not install anywhere). This is what CI runs, and it is
   written to behave identically whether run by hand or by the workflow.
 
-**This build is Apple Silicon (arm64) only** — `ARCHS: arm64` is set
-project-wide because the vendored engine xcframeworks are arm64-only slices.
-The release asset is named `SimpleVPN-<version>-arm64.dmg` on purpose so this
-is never ambiguous.
+Release builds require an Apple silicon Mac with Xcode 27.2 or later and
+produce a universal DMG for Intel and Apple silicon Macs running macOS Tahoe
+26 or later. `Tools/verify-macos-compatibility.sh` checks both architectures
+and the minimum macOS version in the app, extension, framework and helpers.
+Before shipping Intel support, test the notarized build on an Intel Mac
+running Tahoe 26.7.3. Launch the app, approve its extension, connect and
+disconnect a VPN, and confirm traffic flows through the tunnel.
 
 ## Required GitHub secrets
 
@@ -101,8 +104,8 @@ git push origin v0.7-476
 ```
 
 Tag releases as `v<major>.<minor>-<build>` on `main`. Use the next number after
-the checked-in `BUILDNUMBER`. The tag `v0.7-476` ships app version `0.7`, build
-`476`, and the asset `SimpleVPN-0.7-476-arm64.dmg`. The workflow checks that the
+the checked-in `BUILDNUMBER`. The universal release asset uses the filename
+`SimpleVPN-<version>-<build>-universal.dmg`. The workflow checks that the
 signed app's build number matches the tag. Every Xcode Build action—Run, Test, Profile, Archive,
 local distribution and CI distribution—first builds the `BuildNumber` legacy
 dependency. It calls `Tools/bump-build-number.sh` exactly once, advancing the

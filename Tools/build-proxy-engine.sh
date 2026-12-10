@@ -39,7 +39,7 @@ SRC="$REPO/Vendor/proxy-engine/src"
 OUT="$REPO/Vendor/proxy-engine"
 INCLUDE="$OUT/include"
 
-source "$REPO/Tools/routing-native-env.sh"
+source "$REPO/Tools/routing-native-env.sh" "$(uname -m)"
 cd "$SRC"
 
 # go.mod is the source of truth for the pin; fail loudly if it drifts.

@@ -61,7 +61,7 @@ jobs:
             Vendor/libSimpleIPsec.a
             Vendor/openssh/bin/ssh
             Vendor/strongswan-include
-          key: engines-${{ runner.os }}-${{ runner.arch }}-xcode${{ steps.xc.outputs.version }}-${{ hashFiles('Tools/build-openvpn3-xcframework.sh', 'Tools/build-openconnect-xcframework.sh', 'Tools/OpenConnect/*.patch', 'Tools/build-libssh-xcframework.sh', 'Tools/build-openssl.sh', 'Tools/build-strongswan.sh', 'Tools/StrongSwan/**', 'Tools/build-openssh-client.sh', 'Tools/OpenSSH/**') }}
+          key: engines-${{ runner.os }}-${{ runner.arch }}-xcode${{ steps.xc.outputs.version }}-${{ hashFiles('Tools/build-openvpn3-xcframework.sh', 'Tools/build-openconnect-xcframework.sh', 'Tools/OpenConnect/*.patch', 'Tools/build-libssh-xcframework.sh', 'Tools/build-openssl.sh', 'Tools/build-lz4.sh', 'Tools/lib/macos-architectures.sh', 'Tools/build-strongswan.sh', 'Tools/StrongSwan/**', 'Tools/build-openssh-client.sh', 'Tools/OpenSSH/**') }}
 
       - name: Install pinned OpenSSL (cache miss only)
         if: steps.cache.outputs.cache-hit != 'true'

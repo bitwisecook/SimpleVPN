@@ -4,7 +4,7 @@
 # Build the 1Password Go SDK (github.com/1Password/onepassword-sdk-go) as a
 # static C archive for in-process desktop-app authentication — replaces
 # shelling out to the `op` CLI. Compiles the cgo shim in
-# Vendor/onepassword-native/src (-buildmode=c-archive, darwin/arm64, CGO on:
+# Vendor/onepassword-native/src (-buildmode=c-archive, darwin, CGO on:
 # the SDK's desktop-auth path is behind a `cgo` build tag) and installs
 # Vendor/onepassword-native/libopnative.a. The Swift-facing header is the
 # hand-written, stable Vendor/onepassword-native/include/opnative.h — the
@@ -53,9 +53,19 @@ go test ./...
 # to the archive; rename it to libopnative.h (reference only — Swift includes
 # the stable include/opnative.h instead).
 mkdir -p "$INCLUDE"
-CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
-  go build -trimpath -buildmode=c-archive -o "$OUT/libopnative.a" .
-mv "$OUT/libopnative.h" "$INCLUDE/libopnative.h"
+source "$REPO/Tools/lib/macos-architectures.sh"
+staging="$(mktemp -d "$OUT/.opnative.XXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+slices=()
+for architecture in ${ARCHS:-arm64 x86_64}; do
+  select_macos_arch "$architecture"
+  mkdir -p "$staging/$architecture"
+  CGO_ENABLED=1 GOOS=darwin GOARCH="$macos_go_arch" \
+    go build -trimpath -buildmode=c-archive -o "$staging/$architecture/libopnative.a" .
+  slices+=("$staging/$architecture/libopnative.a")
+done
+merge_macos_slices "$OUT/libopnative.a" "${slices[@]}"
+cp "${slices[0]%.a}.h" "$INCLUDE/libopnative.h"
 
 # The stable header must declare exactly what the archive exports.
 # Read nm completely before matching: grep -q in a pipe can make nm fail

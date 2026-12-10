@@ -47,7 +47,7 @@ pathlib.Path(sys.argv[2]).write_bytes(plistlib.dumps(configured))
 print('UI target app: ' + target['UITargetAppPath'])
 PY
 xcodebuild test-without-building -xctestrun "$TEST_CONFIG_DIR/Installed.xctestrun" \
-  -destination 'platform=macOS,arch=arm64' -only-testing:SimpleVPNUITests/InstalledExtensionTests
+  -destination "platform=macOS,arch=$(uname -m)" -only-testing:SimpleVPNUITests/InstalledExtensionTests
 # The UI runner's sandbox refuses systemextensionsctl. Query registration here,
 # without weakening that sandbox or pretending About supplies live provider IPC.
 python3 - <<'PY'

@@ -1,6 +1,6 @@
 # SimpleVPN — Agent & Contributor Guide
 
-Native **macOS 27.2+** SwiftUI app (Swift 6, strict concurrency) that opens VPN tunnels — a Tunnelblick
+Native **macOS 26+** universal SwiftUI app (Swift 6, strict concurrency) that opens VPN tunnels — a Tunnelblick
 replacement. It started as OpenVPN-only and now covers the 16 kinds in `Shared/VPNKind.swift` across
 six engines (OpenVPN 3, OpenConnect SSL-VPNs, WireGuard, Tailscale/Headscale, SSH, native
 IKEv2/IPsec/L2TP, plus the Proxy Tunnel and SSH Network Tunnel netstack kinds). First target config:
@@ -158,10 +158,9 @@ enabled extension registration. They do **not** prove live provider IPC or packe
 
 macOS ships no OpenVPN engine (native VPN = IKEv2/IPsec/L2TP only), so we vendor the **OpenVPN 3 client
 core** (pinned, currently core 3.12) with **OpenSSL 4** + lz4 statically linked, `USE_TUN_BUILDER` on,
-external-PKI dropped (no client-cert/smartcard use). **arm64 only** for now (Apple Silicon; add x86_64
-slices at distribution time if needed).
+external-PKI dropped (no client-cert/smartcard use). The XCFramework bundles `arm64` and `x86_64` slices.
 
-- Rebuild: `./Tools/build-openvpn3-xcframework.sh` (needs Homebrew: asio fmt lz4 xxhash; OpenSSL is built from verified source).
+- Rebuild: `./Tools/build-openvpn3-xcframework.sh` (needs Homebrew: asio fmt xxhash. OpenSSL and LZ4 are built from verified source).
 - Outputs (gitignored): `Vendor/OpenVPNEngine.xcframework` (link) + `Vendor/openvpn3-include/` (bridge
   headers: openvpn3 + asio + openssl). **Run the script after a fresh clone before building in Xcode.**
 - The `PacketTunnel` target links the xcframework and sets `CLANG_CXX_LANGUAGE_STANDARD=c++20`,
@@ -450,7 +449,7 @@ ITS STATE — as quickly as a sighted mouse user. Rules, all binding:
 ## Interface contract
 
 Use the Apple HIG skill from https://github.com/mr8lu/apple-design-hig and current
-Apple primary sources. Target macOS 27.2 or later. Let native windows, split views,
+Apple primary sources. Target macOS 26.0 or later. Let native windows, split views,
 menus, toolbars and controls provide Liquid Glass. Glass is the functional layer;
 setup instructions, form backgrounds, status labels and other content use standard
 materials or semantic fills. Never layer decorative glass cards inside glass controls.

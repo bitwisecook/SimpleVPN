@@ -2,14 +2,14 @@
 # Copyright 2026 James Deucker (bitwisecook)
 # SPDX-License-Identifier: GPL-3.0-only
 # Build OpenConnectEngine.xcframework — libopenconnect (OpenSSL backend) statically
-# linked with its deps for arm64 macOS — so the SSL-VPN engines (Fortinet / F5 APM /
+# linked with its deps for macOS — so the SSL-VPN engines (Fortinet / F5 APM /
 # AnyConnect / GlobalProtect) run in-process instead of shelling out to `openconnect`.
 #
 # Outputs (gitignored, regenerate any time):
 #   Vendor/OpenConnectEngine.xcframework   — link into the OpenConnect provider target
 #   Vendor/openconnect-include/            — openconnect.h for the bridge
 #
-# Homebrew deps (auto-installed): autoconf automake libtool pkg-config lz4.
+# Homebrew deps (auto-installed): autoconf automake libtool pkgconf.
 # OpenSSL is built from verified source by build-openssl.sh.
 # libxml2 + zlib + iconv are macOS *system* libraries — linked at app-link time
 # (-lxml2 -lz -liconv), not vendored (Homebrew ships no static libxml2.a, and the
@@ -25,31 +25,42 @@ PIN=v9.21                 # openconnect release tag — bump deliberately
 # together. The guard below fails loudly if Homebrew drifts from the pin.
 OPENSSL_PIN="4.1.1"
 MIN=26.0
-ARCH=arm64
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$REPO/build/openconnect-src"
-BUILD="$REPO/build/openconnect"
 VENDOR="$REPO/Vendor"
+source "$REPO/Tools/lib/macos-architectures.sh"
+if [[ $# == 0 ]]; then
+  slices=()
+  for architecture in ${ARCHS:-arm64 x86_64}; do
+    "$0" "$architecture"
+    slices+=("$REPO/build/openconnect-$architecture/libOpenConnectEngine.a")
+  done
+  package_macos_engine OpenConnectEngine "$VENDOR/OpenConnectEngine.xcframework" "${slices[@]}"
+  exit 0
+fi
+select_macos_arch "$1"
+ARCH="$macos_arch"
+BUILD="$REPO/build/openconnect-$ARCH"
 
 echo "==> Homebrew deps"
-for f in autoconf automake libtool pkg-config lz4; do
+for f in autoconf automake libtool pkgconf; do
   brew list "$f" >/dev/null 2>&1 || brew install "$f"
 done
 # Use deployment-compatible static libraries on hosts with newer Homebrew bottles.
-O3="${OPENSSL_ROOT_DIR:-$REPO/build/pinned-openssl}"
+O3="${OPENSSL_ROOT_DIR:-$REPO/build/pinned-openssl-$ARCH}"
 if [ -z "${OPENSSL_ROOT_DIR:-}" ]; then
-  "$REPO/Tools/build-openssl.sh"
+  "$REPO/Tools/build-openssl.sh" "$ARCH"
 fi
-LZ4="${LZ4_ROOT_DIR:-$(brew --prefix lz4)}"
+LZ4="${LZ4_ROOT_DIR:-$REPO/build/pinned-lz4-$ARCH}"
+if [ -z "${LZ4_ROOT_DIR:-}" ]; then
+  "$REPO/Tools/build-lz4.sh" "$ARCH"
+fi
 SDK="$(xcrun --show-sdk-path)"   # system libxml2 headers live here
 
 # Enforce the OpenSSL pin so this build is reproducible and stays byte-aligned
 # with the other two engine builds (see OPENSSL_PIN above).
-have_ssl=""
-if [ -x "$O3/bin/openssl" ]; then
-  have_ssl="$("$O3/bin/openssl" version 2>/dev/null | awk '{print $2}')"
-fi
+have_ssl="$(awk -F'"' '/OPENSSL_VERSION_STR / {print $2; exit}' "$O3/include/openssl/opensslv.h")"
 if [ "$have_ssl" != "$OPENSSL_PIN" ]; then
   echo "FATAL: OpenSSL is ${have_ssl:-missing} but the pin is $OPENSSL_PIN."
   echo "       Run Tools/build-openssl.sh, then rebuild all three engines."
@@ -63,7 +74,7 @@ LZ4_PIN="1.11.1"
 have_lz4="$(awk '/^Version:/ {print $2; exit}' "$LZ4/lib/pkgconfig/liblz4.pc")"
 if [ "$have_lz4" != "$LZ4_PIN" ]; then
   echo "FATAL: lz4 is ${have_lz4:-not installed} but the pin is $LZ4_PIN."
-  echo "       Align Homebrew or bump LZ4_PIN here and in build-openvpn3-xcframework.sh's"
+  echo "       Align the dependency version or bump LZ4_PIN here and in build-openvpn3-xcframework.sh's"
   echo "       BREW_PINS, then rebuild both engines."
   exit 1
 fi
@@ -89,6 +100,7 @@ export LIBXML2_LIBS="-lxml2"
 
 echo "==> configure (static, OpenSSL backend, system libxml2, CLI extras off)"
 cd "$WORK"
+if [[ -f Makefile ]]; then make distclean; fi
 # Recreate Automake's auxiliary links too: a Homebrew tool upgrade can leave
 # configure executable while compile/install-sh/config.* point at a removed keg.
 if [ ! -x ./configure ] || [ ! -f compile ] || [ ! -f missing ] \
@@ -96,7 +108,7 @@ if [ ! -x ./configure ] || [ ! -f compile ] || [ ! -f missing ] \
   ./autogen.sh
 fi
 ./configure \
-  --host="$ARCH-apple-darwin" \
+  --build="$(uname -m)-apple-darwin" --host="$ARCH-apple-darwin" \
   --with-openssl --without-gnutls \
   --enable-static --disable-shared \
   --without-libpcsclite --without-stoken --without-libpskc \
@@ -132,13 +144,9 @@ if ! nm "$BUILD/libOpenConnectEngine.a" 2>/dev/null | grep -c '_openconnect_vpni
   echo "FATAL: libopenconnect symbols missing — the merge produced an incomplete archive."; exit 1
 fi
 
-echo "==> package xcframework"
-mkdir -p "$VENDOR"; rm -rf "$VENDOR/OpenConnectEngine.xcframework"
-xcodebuild -create-xcframework -library "$BUILD/libOpenConnectEngine.a" -output "$VENDOR/OpenConnectEngine.xcframework"
-
 echo "==> vendor headers"
 rm -rf "$VENDOR/openconnect-include"; mkdir -p "$VENDOR/openconnect-include"
 cp "$WORK/openconnect.h" "$VENDOR/openconnect-include/"
 
-echo "==> done: $VENDOR/OpenConnectEngine.xcframework"
+echo "==> built $ARCH libOpenConnectEngine.a"
 echo "    (app/provider must also link -lz -liconv and Security/CoreFoundation)"

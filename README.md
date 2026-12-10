@@ -5,7 +5,7 @@
   <img src="Docs/Assets/AppIcon.png" width="112" height="112" alt="SimpleVPN app icon">
 </picture>
 
-A native macOS OpenVPN client — SwiftUI, Swift 6 (strict concurrency), macOS 27.2+, built as a
+A native macOS OpenVPN client — SwiftUI, Swift 6 (strict concurrency), macOS Tahoe 26 or later on Intel and Apple silicon, built as a
 Tunnelblick replacement. The tunnel runs in a Network Extension **system extension** driving the
 [OpenVPN 3](https://github.com/OpenVPN/openvpn3) client core, so it installs like a normal app
 (notarized, Developer ID) and shows up in System Settings ▸ VPN like a first-class citizen.
@@ -23,14 +23,12 @@ Tunnelblick replacement. The tunnel runs in a Network Extension **system extensi
 
 ## Building
 
-Requires Xcode 27.2+ (for the Icon Composer source), [XcodeGen](https://github.com/yonaskolb/XcodeGen), Homebrew
-for native engine prerequisites (installed by the engine scripts), Go 1.27.5+ for the static
-engines, and Rust with the `aarch64-apple-darwin` target for the routing evaluator.
-Release CI uses Rust 1.100.0. Xcode builds and statically links the evaluator into the packet
-tunnel and the embedded routing checker.
+Build on an Apple silicon Mac with Xcode 27.2 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen),
+Homebrew, Go 1.27.5 or later, and Rust 1.100.1 with Clippy and both the
+`aarch64-apple-darwin` and `x86_64-apple-darwin` targets. The app, packet tunnel,
+native engines and bundled tools build for both architectures.
 
 ```sh
-./Tools/build-openssl.sh               # verified static OpenSSL for macOS 26
 ./Tools/build-openvpn3-xcframework.sh   # one-time: builds Vendor/OpenVPNEngine.xcframework
 ./Tools/build-openconnect-xcframework.sh
 ./Tools/build-libssh-xcframework.sh
@@ -45,11 +43,10 @@ open SimpleVPN.xcodeproj
 
 On Xcode 27, install the Metal compiler component with
 `xcodebuild -downloadComponent MetalToolchain` before building the app.
-Native static libraries must support macOS 26. If Homebrew supplies bottles for
-a newer host OS, set `OPENSSL_ROOT_DIR`, `LZ4_ROOT_DIR`, and `LIBFIDO2_ROOT_DIR`
-to installations built for macOS 26 when running the three native engine scripts.
-Their versions must match the scripts' pins; all three engines default to the same
-repository-local OpenSSL installation built by `Tools/build-openssl.sh`. Go archives explicitly target macOS 26 regardless of the host SDK.
+The engine scripts build pinned OpenSSL, LZ4, libfido2 and libcbor from source
+for macOS 26. Both slices of the app and bundled executables are checked before
+release. Apple Intelligence setup suggestions require eligible hardware. Manual
+setup and configuration import are available on Intel.
 See [Docs/Drift.md §14](Docs/Drift.md#14-engine-dependency-pins--coordinated-versions--keep-separate)
 for the WireGuard and gVisor compatibility constraints.
 

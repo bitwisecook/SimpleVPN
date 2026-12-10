@@ -4,17 +4,15 @@
 # Source with REPO set to the repository root.
 export PATH="${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 source "$REPO/Tools/routing-rust-paths.sh" "$REPO"
-case "${ARCHS:-arm64}" in
-  arm64) ;;
-  *) echo "error: the shipping engine frameworks support arm64 only (requested $ARCHS)" >&2; exit 1 ;;
-esac
+source "$REPO/Tools/lib/macos-architectures.sh"
+select_macos_arch "${1:?expected a macOS architecture}"
 
 # Build against the same macOS minimum as the other static engine archives.
 export MACOSX_DEPLOYMENT_TARGET=26.0
 ROUTING_CARGO_DIR="$REPO/build/routing-core"
 cargo build --manifest-path "$REPO/Vendor/routing-core/Cargo.toml" --target-dir "$ROUTING_CARGO_DIR" \
-  --target aarch64-apple-darwin --locked --offline --release --quiet
-ROUTING_RUST_LIB_DIR="$ROUTING_CARGO_DIR/aarch64-apple-darwin/release"
+  --target "$macos_rust_target" --locked --offline --release --quiet
+ROUTING_RUST_LIB_DIR="$ROUTING_CARGO_DIR/$macos_rust_target/release"
 ROUTING_RUST_ARCHIVE="$ROUTING_RUST_LIB_DIR/libsimplevpn_routing_core.a"
 
 # Go does not track external C headers or static archives in its cache. Rebuild
@@ -27,7 +25,7 @@ routing_link="$ROUTING_RUST_LIB_DIR/lib$routing_link_name.a"
 if [[ ! -L "$routing_link" ]]; then
   ln -s libsimplevpn_routing_core.a "$routing_link" || [[ -L "$routing_link" ]]
 fi
-export CGO_ENABLED=1 GOOS=darwin GOARCH=arm64
+export CGO_ENABLED=1 GOOS=darwin GOARCH="$macos_go_arch"
 export CGO_CFLAGS="-mmacosx-version-min=26.0 -DSIMPLEVPN_ROUTING_ABI_${header_digest}=1 ${CGO_CFLAGS:-}"
 export CGO_LDFLAGS="-mmacosx-version-min=26.0 ${CGO_LDFLAGS:-}"
 # Pass the archive to the final executable linker once. CGO_LDFLAGS would

@@ -1,6 +1,6 @@
 # Embedded IPsec engine
 
-Run `Tools/build-strongswan.sh` on arm64 macOS. It builds the static packet-flow library, installs its headers under `Vendor/strongswan-include`, and runs local peer tests. Setting `IPSEC_UDP_PEER_TEST=1` also runs the native UDP tests on loopback and exchanges data through two simultaneous member workers with identical negotiated routes. The fixtures use synthetic identities, temporary certificate anchors and private socketpairs. The trust tests require access to the macOS trust service.
+Run `Tools/build-strongswan.sh` on the build Mac. It compiles the static packet-flow library for arm64 and x86_64, installs its headers under `Vendor/strongswan-include`, and runs local peer tests on the build host architecture. Setting `IPSEC_UDP_PEER_TEST=1` also runs the native UDP tests on loopback and exchanges data through two simultaneous member workers with identical negotiated routes. The fixtures use synthetic identities, temporary certificate anchors and private socketpairs. The trust tests require access to the macOS trust service.
 
 ## Dependencies
 

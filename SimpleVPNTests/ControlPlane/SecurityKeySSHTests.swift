@@ -109,7 +109,7 @@ struct SecurityKeySSHTests {
             .deletingLastPathComponent()      // SimpleVPNTests/
             .deletingLastPathComponent()      // repo root
         let archive = repoRoot.appendingPathComponent(
-            "Vendor/SSHEngine.xcframework/macos-arm64/libSSHEngine.a")
+            "Vendor/SSHEngine.xcframework/macos-arm64_x86_64/libSSHEngine.a")
         return FileManager.default.fileExists(atPath: archive.path) ? archive : nil
     }()
 

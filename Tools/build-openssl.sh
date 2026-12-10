@@ -7,8 +7,10 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PIN="$(awk -F'"' '/^OPENSSL_PIN=/{print $2; exit}' "$REPO/Tools/build-openvpn3-xcframework.sh")"
 SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
-PREFIX="$REPO/build/pinned-openssl"
-WORK="$REPO/build/pinned-openssl-src"
+source "$REPO/Tools/lib/macos-architectures.sh"
+select_macos_arch "${1:-$(uname -m)}"
+PREFIX="$REPO/build/pinned-openssl-$macos_arch"
+WORK="$REPO/build/pinned-openssl-src-$macos_arch"
 TARBALL="$REPO/build/openssl-$PIN.tar.gz"
 for script in build-openconnect-xcframework.sh build-libssh-xcframework.sh; do
   other="$(awk -F'"' '/^OPENSSL_PIN=/{print $2; exit}' "$REPO/Tools/$script")"
@@ -16,7 +18,7 @@ for script in build-openconnect-xcframework.sh build-libssh-xcframework.sh; do
 done
 # The receipt binds this installation to this script's source checksum, target
 # and flags, rather than trusting an unrelated executable's version string.
-RECEIPT="$PIN $SHA256 darwin64-arm64-cc macOS26.0 no-shared no-module"
+RECEIPT="$PIN $SHA256 $macos_openssl_target macOS26.0 no-shared no-module $(shasum -a 256 < "$0")"
 if [ -f "$PREFIX/.simplevpn-build" ] && [ "$(cat "$PREFIX/.simplevpn-build")" = "$RECEIPT" ] \
    && [ -f "$PREFIX/lib/libssl.a" ] && [ -f "$PREFIX/lib/libcrypto.a" ]; then
   echo "==> OpenSSL $PIN already built for macOS 26"
@@ -32,7 +34,7 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 tar -xf "$TARBALL" -C "$WORK" --strip-components=1
 cd "$WORK"
-./Configure darwin64-arm64-cc --prefix="$PREFIX" --libdir=lib \
+./Configure $macos_openssl_target --prefix="$PREFIX" --libdir=lib \
   no-shared no-module -mmacosx-version-min=26.0
 make -j"$(sysctl -n hw.ncpu)"
 make install_sw

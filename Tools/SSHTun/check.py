@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(prefix="simplevpn-ssh-tun-") as tmp:
     client, server = Path(tmp)/"client", Path(tmp)/"peer"
     sp.run(["xcrun", "clang", "-fobjc-arc", "-fblocks", "-Werror",
             "-IShared", "-IVendor/libssh-include", "Shared/SSHBridge.m", fixture/"probe.m",
-            "Vendor/SSHEngine.xcframework/macos-arm64/libSSHEngine.a",
+            "Vendor/SSHEngine.xcframework/macos-arm64_x86_64/libSSHEngine.a",
             "-framework", "Foundation", "-framework", "IOKit", "-framework", "CoreFoundation",
             "-lz", "-lgssapi_krb5", "-o", client], cwd=root, check=True)
     sp.run(["go", "build", "-o", server, fixture/"peer.go"], cwd=root/"Vendor/tailscale-engine/src", check=True)

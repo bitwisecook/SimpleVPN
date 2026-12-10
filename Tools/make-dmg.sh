@@ -20,10 +20,8 @@ fi
 mkdir -p "$REPO/build" "$OUT_DIR"
 STAGE="$(mktemp -d "$REPO/build/dmg-stage.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
-# ARCHS is arm64-only project-wide (project.yml: engine xcframeworks are arm64
-# slices) so the filename must say so — an unqualified SimpleVPN.dmg that
-# silently fails to launch on Intel would be a support disaster.
-DMG_NAME="SimpleVPN-${VERSION}-arm64.dmg"
+"$REPO/Tools/verify-macos-compatibility.sh" "$APP"
+DMG_NAME="SimpleVPN-${VERSION}-universal.dmg"
 DMG="$OUT_DIR/$DMG_NAME"
 BUILDNO="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")"
 
@@ -42,7 +40,7 @@ SimpleVPN — Read Me First
 2. If prompted, approve the SimpleVPN network extension in System Settings >
    General > Login Items & Extensions.
 
-This build is Apple Silicon (arm64) only.
+Requires macOS Tahoe 26 or later on a compatible Intel or Apple silicon Mac.
 EOF
 
 echo "==> build Finder layout and create $DMG_NAME"

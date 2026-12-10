@@ -43,7 +43,7 @@ enum VPNSetupIntelligence {
             in the supplied text. Do not extract passwords, keys, verification codes or accounts.
             """
         }
-        let session = LanguageModelSession(model: SystemLanguageModel.default, dynamicInstructions: instructions)
+        let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
         let response = try await session.respond(to: source, generating: VPNSetupExtractedHints.self)
         try Task.checkCancellation()
         var result = validated(response.content, source: text)

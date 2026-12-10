@@ -34,4 +34,4 @@ if [ "${1:-}" = --icon-composer ]; then
   fi
 fi
 
-echo "Toolchain ready (macOS SDK $SDK_VERSION; deployment target macOS 27.2)."
+echo "Toolchain ready (macOS SDK $SDK_VERSION; deployment target macOS 26.0)."
