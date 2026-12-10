@@ -12,7 +12,7 @@ import tempfile
 out = Path(sys.argv[1]).resolve()
 patch = Path(__file__).with_name("member-underlay.patch")
 module = json.loads(subprocess.check_output(["go", "mod", "download", "-json", "tailscale.com"], env={**os.environ, "GOWORK": "off"}))
-if module.get("Version") != "v1.106.3" or not module.get("Dir"):
+if module.get("Version") != "v1.106.4" or not module.get("Dir"):
     sys.exit("The Tailscale underlay patch requires a review against the selected module.")
 source = Path(module["Dir"])
 files = ["net/netmon/netmon.go", "net/netns/netns.go", "net/netns/netns_darwin.go"]
@@ -38,7 +38,7 @@ if not dest.exists():
             (staged / name).parent.chmod(0o755)
         staged.chmod(0o755)
         subprocess.run(["patch", "--batch", "-s", "-p1", "-i", str(patch.resolve())], cwd=staged, check=True)
-        workspace = "go 1.27.4\n\nuse " + json.dumps(str(engine)) + "\nreplace tailscale.com => " + json.dumps(str(dest)) + "\n"
+        workspace = "go 1.27.5\n\nuse " + json.dumps(str(engine)) + "\nreplace tailscale.com => " + json.dumps(str(dest)) + "\n"
         (staged / "go.work").write_text(workspace)
         try:
             os.rename(staged, dest)

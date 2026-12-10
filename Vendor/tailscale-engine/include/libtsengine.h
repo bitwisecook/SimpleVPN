@@ -63,6 +63,8 @@ static void tsInstanceString(TSInstanceStringCallback f, uint64_t c, const char 
 #include <stdlib.h>
 #include <string.h>
 typedef void (*VRPacketCallback)(uint64_t context, const unsigned char *bytes, int length);
+typedef int (*VRPortSendCallback)(uint64_t, uint32_t, uint64_t, const unsigned char *, int);
+static int vrSend(VRPortSendCallback f,uint64_t c,uint32_t slot,uint64_t gen,const unsigned char *p,int n) { return f(c,slot,gen,p,n); }
 static void vrPacket(VRPacketCallback f, uint64_t c, const unsigned char *p, int n) { if (f) f(c,p,n); }
 
 #line 1 "cgo-generated-wrapper"
@@ -175,6 +177,10 @@ extern char* TSNodeState(uint64_t handle);
 extern char* TSNodeStateSince(uint64_t handle, uint64_t revision);
 extern char* TSAckNodeState(uint64_t handle, uint64_t revision);
 extern char* VRCreateInstance(char* configuration, uint64_t context, VRPacketCallback packetOut);
+extern char* VRCreateInstanceWithPorts(char* configuration, uint64_t context, VRPacketCallback packetOut, VRPortSendCallback portSend);
+extern int VRPortReturn(uint64_t handle, uint32_t slot, uint64_t generation, void* raw, int length);
+extern int VRRevokePort(uint64_t handle, uint32_t slot, uint64_t generation);
+extern int VRReplacePort(uint64_t handle, uint32_t slot, uint64_t old, char* member);
 extern int VRPacketIn(uint64_t handle, void* bytes, int length);
 extern int VRPacketInWithSource(uint64_t handle, void* bytes, int length, char* source, uint64_t owner);
 extern char* VRApplyPolicy(uint64_t handle, char* policy);
@@ -182,6 +188,7 @@ extern char* VRCheckPolicy(uint64_t handle, char* policy);
 extern char* VRValidateEvents(char* source);
 extern char* VRInspect(uint64_t handle, char* request);
 extern char* VRStatus(uint64_t handle);
+extern char* VRPortPacketStats(uint64_t handle, uint32_t slot);
 extern char* VRStopPort(uint64_t handle, char* id);
 extern char* VRStopInstance(uint64_t handle);
 extern void VRFree(char* text);

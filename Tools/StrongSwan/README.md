@@ -4,7 +4,7 @@ Run `Tools/build-strongswan.sh` on arm64 macOS. It builds the static packet-flow
 
 ## Dependencies
 
-- strongSwan 6.1.0 supplies IKE, peer authentication, CHILD_SA negotiation, ESP and replay protection. The build pins the release tarball SHA-256. The release signature was verified with Andreas Steffen's OpenPGP fingerprint `948F 158A 4E76 A27B F3D0 7532 DF42 C170 B34D BA77`. [Upstream releases](https://download.strongswan.org/)
+- strongSwan 6.2.0 supplies IKE, peer authentication, CHILD_SA negotiation, ESP and replay protection. The build pins the release tarball SHA-256. The release signature was verified with Andreas Steffen's OpenPGP fingerprint `948F 158A 4E76 A27B F3D0 7532 DF42 C170 B34D BA77`. [Upstream releases](https://download.strongswan.org/)
 - lwIP 2.2.1 supplies the L2TPv2 client, PPP, MSCHAPv2, LCP and IPCP. The build pins the upstream commit and SHA-256 of its Git archive. Only the L2TP backend starts its event loop. It uses bounded datagram queues and wakes for packet arrival, shutdown and protocol deadlines. [Upstream source](https://github.com/lwip-tcpip/lwip/tree/77dcd25a72509eb83f72b033d219b1d40cd8eb95)
 - The IKE crypto plugin links the project's pinned OpenSSL library. License notices for strongSwan, lwIP and the embedded PPP code ship under `SimpleVPN/Resources/Licenses`.
 

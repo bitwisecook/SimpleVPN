@@ -32,7 +32,7 @@ set -euo pipefail
 # Resolve updates with gvisor.dev/gvisor@go: @latest selects the Bazel-only
 # master branch, which cannot be compiled with standard Go tooling.
 GVISOR_MODULE="gvisor.dev/gvisor"
-GVISOR_VERSION="v0.0.0-20261203064425-48794468a971"
+GVISOR_VERSION="v0.0.0-20261207201845-820ace4e285a"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$REPO/Vendor/proxy-engine/src"

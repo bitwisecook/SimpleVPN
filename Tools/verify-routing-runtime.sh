@@ -7,7 +7,7 @@ helpers="$app/Contents/Helpers"
 provider_id="com.bragi0.SimpleVPN.PacketTunnel"
 extension="$app/Contents/Library/SystemExtensions/$provider_id.systemextension"
 provider="$extension/Contents/MacOS/$provider_id"
-if ! LC_ALL=C /usr/bin/grep -aFq 'SimpleVPN IPsec packet flow / strongSwan 6.1.0' "$provider"; then
+if ! LC_ALL=C /usr/bin/grep -aFq 'SimpleVPN IPsec packet flow / strongSwan 6.2.0' "$provider"; then
     echo "error: packet provider is missing the verified strongSwan engine" >&2
     exit 1
 fi

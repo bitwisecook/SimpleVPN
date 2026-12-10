@@ -14,7 +14,7 @@ An LSP client can request `simplevpn/syntaxTree` for declaration and expression 
 
 ## Run the offline prototype
 
-From the repository directory containing `project.yml`, run the build script with Go 1.27.4 and the macOS Swift toolchain. Double-click **Routing Editor.app** in `build/routing-editor`, or launch it from Terminal.
+From the repository directory containing `project.yml`, run the build script with Go 1.27.5 and the macOS Swift toolchain. Double-click **Routing Editor.app** in `build/routing-editor`, or launch it from Terminal.
 
 ```sh
 Tools/RoutingEditor/build.sh

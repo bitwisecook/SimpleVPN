@@ -24,7 +24,7 @@ Tunnelblick replacement. The tunnel runs in a Network Extension **system extensi
 ## Building
 
 Requires Xcode 27.2+ (for the Icon Composer source), [XcodeGen](https://github.com/yonaskolb/XcodeGen), Homebrew
-for native engine prerequisites (installed by the engine scripts), Go 1.27.4+ for the static
+for native engine prerequisites (installed by the engine scripts), Go 1.27.5+ for the static
 engines, and Rust with the `aarch64-apple-darwin` target for the routing evaluator.
 Release CI uses Rust 1.100.0. Xcode builds and statically links the evaluator into the packet
 tunnel and the embedded routing checker.

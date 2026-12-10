@@ -9,7 +9,7 @@
  	{
  		return status;
  	}
-@@ -593,6 +593,10 @@
+@@ -621,6 +621,10 @@
  										 data->type, data->sa, id->mark,
  										 data->prio);
  
@@ -17,7 +17,7 @@
 +	{
 +		return status;
 +	}
- 	policy = create_policy_entry(id->src_ts, id->dst_ts, id->dir);
+ 	policy = create_policy_entry(id->src_ts, id->dst_ts, id->dir, data->type);
  
  	this->mutex->lock(this->mutex);
 --- a/src/libstrongswan/collections/blocking_queue.h

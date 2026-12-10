@@ -6,8 +6,8 @@
 # (Andreas Steffen, 948F158A4E76A27BF3D07532DF42C170B34DBA77).
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-version=6.1.0
-digest=fe6c97481298767213cfc2e9a1da29fdd8018d481ff4cb9cf0283099654f20d4
+version=6.2.0
+digest=d67e527b9d5c4293e5f018e58736e2617f51a2c1761665ca1b6ff34cf3a0421c
 work="${STRONGSWAN_BUILD_DIR:-$repo/build/strongswan-$version}"
 source_dir="$work/src"
 archive="${STRONGSWAN_TARBALL:-$work/strongswan-$version.tar.bz2}"

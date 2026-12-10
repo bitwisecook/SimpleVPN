@@ -380,6 +380,16 @@ SwiftNIO 2.105.3. The vendored SOCKS sources and notices match SwiftNIO
 Extras 1.35.4. Release CI uses Rust 1.100.1 and RoutingLSP’s locked crates
 already resolve to the latest versions compatible with its Rust 1.85 minimum.
 
+**Dependency refresh (2026-12-10):** SimpleVPN 0.11 uses Go 1.27.5,
+Tailscale 1.106.4 with its matching WireGuard revision `5d2f71d36889`, and
+gVisor's generated Go branch at `820ace4e285a` in both Go netstacks.
+The later gVisor netip migration removes APIs used by Tailscale 1.106.4
+and the proxy engine. Advance the shared pin when both consumers support
+the new API. OpenVPN uses `bf2607317d0f45658a51781e8d8ee21abe85f1ba`;
+strongSwan 6.2.0 retains the local packet-flow and L2TP patches.
+SwiftNIO uses 2.106.0. RoutingLSP's offline crates include serde 1.0.230
+and memchr 2.8.4, keeping the Rust 1.85 minimum.
+
 **Verdict: KEEP SEPARATE — each engine builds independently, with coordinated
 pins.** Verify all engine archives whenever a shared dependency changes.
 

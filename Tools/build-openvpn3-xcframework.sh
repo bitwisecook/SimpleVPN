@@ -12,7 +12,7 @@
 # OpenSSL is built from verified source by build-openssl.sh.
 set -euo pipefail
 
-PIN=662d07ea8d5b52103ff9d02c084fdd60892bb363   # openvpn3 revision (core 3.12) — bump deliberately
+PIN=bf2607317d0f45658a51781e8d8ee21abe85f1ba   # openvpn3 revision (core 3.12) — bump deliberately
 # Keep IDENTICAL across all three engine scripts (see build-openconnect for why:
 # three statically-bundled OpenSSL copies land in one binary; version skew between
 # them is a linker/ABI hazard). Bump all three together.
