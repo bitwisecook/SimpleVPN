@@ -292,7 +292,7 @@ nonisolated extension TailscaleConfig {
     /// Parse a comma/newline/space separated list into individual entries. The
     /// editor stores one string; the engine wants a list.
     static func splitRoutes(_ raw: String) -> [String] {
-        raw.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " || $0 == "\t" })
+        raw.split(whereSeparator: { $0 == "," || $0.isWhitespace })
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
     }
@@ -379,6 +379,15 @@ nonisolated struct TailscalePrefsPatch: Codable, Sendable, Equatable {
     var exitNode: String?
     var exitNodeAllowLANAccess: Bool?
     var advertiseRoutes: [String]?
+
+    /// The engine applied the rest of the patch but not `advertiseRoutes`: a session
+    /// that started sharing nothing cannot forward for other machines.
+    static let reconnectMessage = "Saved. To start sharing these networks, disconnect this VPN and connect it again."
+
+    static func needsReconnect(engineReply: String) -> Bool {
+        struct Reply: Decodable { var needsReconnect: Bool? }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(engineReply.utf8)))?.needsReconnect == true
+    }
 
     func jsonString() -> String {
         let enc = JSONEncoder()

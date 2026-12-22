@@ -33,11 +33,10 @@ nonisolated struct WireGuardConfig: Codable, Sendable, Equatable, Identifiable {
     var addresses: [String] = []     // e.g. "10.0.0.2/32"
     var dns: [String] = []
     /// Domains to append to a SHORT name before looking it up ("nas" →
-    /// "nas.corp.example"). `wg-quick` has no field for a search list — its `DNS=`
-    /// line carries resolvers only — so without this a short internal name never
-    /// resolves over a WireGuard tunnel while its FQDN does (Docs/Networking.md
-    /// §4.4). SimpleVPN's own key in the saved config; nothing is written to an
-    /// exported `.conf`, because there is no wg-quick key to write it to.
+    /// "nas.corp.example"). A `wg-quick` file has no key of its own for these: its
+    /// `DNS =` line lists resolvers AND search domains, told apart by whether the
+    /// entry is an IP address. They are stored apart here and share that line again
+    /// in an exported `.conf` (Docs/Networking.md §4.4).
     var searchDomains: [String] = []
     /// Keep this Mac's own network reachable while the tunnel is up: the networks
     /// its interfaces are on, plus link-local and multicast, become excluded routes.
@@ -109,11 +108,13 @@ nonisolated struct WireGuardConfig: Codable, Sendable, Equatable, Identifiable {
 
 extension WireGuardConfig {
     /// Parse a wg-quick .conf. Lenient: unknown keys are ignored, extra peers kept.
+    /// `Address`, `DNS` and `AllowedIPs` may each be repeated, and every line counts.
     nonisolated static func parse(_ text: String, name: String) -> WireGuardConfig {
         var c = WireGuardConfig(name: name)
         enum Section { case none, interface, peer }
         var section: Section = .none
         var peerIndex = 0
+        var sawAllowedIPs = false
 
         func values(_ s: String) -> [String] {
             s.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -142,8 +143,12 @@ extension WireGuardConfig {
 
             switch (section, key) {
             case (.interface, "privatekey"): c.privateKey = val
-            case (.interface, "address"): c.addresses = values(val)
-            case (.interface, "dns"): c.dns = values(val)
+            case (.interface, "address"): c.addresses += values(val)
+            case (.interface, "dns"):
+                for entry in values(val) {
+                    if isSearchDomain(dnsEntry: entry) { c.searchDomains.append(entry) }
+                    else { c.dns.append(entry) }
+                }
             case (.interface, "mtu"): c.mtu = Int(val)
             case (.interface, "listenport"): c.listenPort = Int(val)
             case (.interface, "fwmark"): c.fwMark = val
@@ -151,7 +156,10 @@ extension WireGuardConfig {
             case (.peer, "publickey"): c.peerPublicKey = val
             case (.peer, "presharedkey"): c.presharedKey = val
             case (.peer, "endpoint"): c.endpoint = val
-            case (.peer, "allowedips"): c.allowedIPs = values(val)
+            case (.peer, "allowedips"):
+                // The first line replaces the built-in full tunnel; the rest add to it.
+                if !sawAllowedIPs { c.allowedIPs = []; sawAllowedIPs = true }
+                c.allowedIPs += values(val)
             case (.peer, "persistentkeepalive"): c.persistentKeepalive = Int(val)
             default: break
             }
@@ -164,7 +172,8 @@ extension WireGuardConfig {
         var out = "[Interface]\n"
         if !privateKey.isEmpty { out += "PrivateKey = \(privateKey)\n" }
         if !addresses.isEmpty { out += "Address = \(addresses.joined(separator: ", "))\n" }
-        if !dns.isEmpty { out += "DNS = \(dns.joined(separator: ", "))\n" }
+        let dnsLine = dns + searchDomains
+        if !dnsLine.isEmpty { out += "DNS = \(dnsLine.joined(separator: ", "))\n" }
         if let mtu { out += "MTU = \(mtu)\n" }
         if let listenPort { out += "ListenPort = \(listenPort)\n" }
         if !fwMark.isEmpty { out += "FwMark = \(fwMark)\n" }
@@ -294,18 +303,16 @@ extension WireGuardConfig {
     /// `name` is the imported file's name when there is one (a file import), nil
     /// when the text came from the paste sheet and the VPN keeps the name it has.
     ///
-    /// The same reasoning covers the two settings that are OURS and have no wg-quick
-    /// key at all — the search list and the local-network carve-out. A `.conf` cannot
-    /// express either, so a file can never be an instruction to change them, and
-    /// taking the imported (default) value would silently turn the carve-out off and
-    /// throw the search list away on any re-import.
+    /// The same reasoning covers a file whose `DNS =` lines name no search domain: the
+    /// stored list stays. And the local-network carve-out has no wg-quick key at all,
+    /// so a file can never be an instruction to change it.
     func applyingImport(_ imported: WireGuardConfig, name: String?) -> WireGuardConfig {
         var next = imported
         next.id = id                                    // identity is never imported
         next.name = name ?? self.name
         if next.privateKey.isEmpty { next.privateKey = privateKey }
         if next.presharedKey.isEmpty { next.presharedKey = presharedKey }
-        next.searchDomains = searchDomains
+        if next.searchDomains.isEmpty { next.searchDomains = searchDomains }
         next.allowLocalNetworkAccess = allowLocalNetworkAccess
         return next
     }
@@ -920,6 +927,14 @@ nonisolated extension WireGuardConfig {
             // against each allowed network at that network's own length.
             return prefixes.contains { RoutePrefixMath.overlaps(server, $0) } ? nil : server
         }
+    }
+
+    /// Whether an entry on a `DNS =` line is a search domain. Something that is neither
+    /// an address nor a usable domain ("10.0.0.1/32", "10.0.0.999": no top-level
+    /// domain is a number) is left with the resolvers, where the editor shows it.
+    nonisolated static func isSearchDomain(dnsEntry raw: String) -> Bool {
+        guard !isIPLiteral(raw), DNSSearchDomains.problem(raw) == nil else { return false }
+        return DNSSearchDomains.normalized(one: raw).split(separator: ".").last?.allSatisfy(\.isNumber) == false
     }
 
     /// Whether this is a bare IPv4/IPv6 address literal (as opposed to a search

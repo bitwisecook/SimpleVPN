@@ -565,3 +565,29 @@ import NetworkExtension
         #expect(SSHNetSettings.specs(in: .traffic).count > 0)
     }
 }
+
+/// `openDirectTCPIP` holds the whole SSH session until the server answers, so one
+/// address that never answers stops every other flow. The network tunnel asks with
+/// `beginDirectTCPIP` instead (proven live by Tools/SSHNetworkTunnel/check.py).
+@Suite struct SSHChannelOpenDisciplineTests {
+    private func source(_ path: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    }
+
+    @Test func theNetworkTunnelNeverWaitsForAChannelInsideLibssh() throws {
+        let engine = try source("PacketTunnel/Engines/SSHNetworkTunnelEngine.swift")
+        #expect(engine.contains("beginDirectTCPIP("))
+        #expect(!engine.contains("openDirectTCPIP("), "a dial would stall every other flow on the session")
+    }
+
+    @Test func theAppsSOCKSEngineStillDoes() throws {
+        let engine = try source("SimpleVPN/ControlPlane/SSHTunnelEngine.swift")
+        #expect(engine.contains("openDirectTCPIP("), """
+            SSHTunnelEngine no longer blocks its session on a channel open. That was the \
+            exclusion this test marks: delete it, and the blocking call too if it has no \
+            callers left outside the tests.
+            """)
+    }
+}

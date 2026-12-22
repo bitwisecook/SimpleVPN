@@ -802,8 +802,8 @@ exports that explicitly include secrets; an ordinary export requires pairing aga
 
 <h2 id="wg-search-domains">Search Domains</h2>
 <p class="default">Default: empty — only full names resolve.</p>
-<p>The domains to try when you type a short name. With <code>corp.example</code> listed, <code>nas</code> is looked up as <code>nas.corp.example</code>; without it, <code>nas</code> finds nothing while <code>nas.corp.example</code> works perfectly. That asymmetry is the commonest “DNS is broken on this VPN” report, and it is not a fault in the tunnel — a WireGuard configuration file has no line for a search list, so there is nothing for SimpleVPN to read from the file your provider gave you. Type them here, separated by commas, in the order you want them tried.</p>
-<p>Only used when <a href="#wg-dns">DNS Servers</a> is filled in: the search list belongs to the resolvers this tunnel advertises. Exporting the configuration for another WireGuard client leaves this out, because the format has nowhere to put it.</p>
+<p>The domains to try when you type a short name. With <code>corp.example</code> listed, <code>nas</code> is looked up as <code>nas.corp.example</code>; without it, <code>nas</code> finds nothing while <code>nas.corp.example</code> works perfectly. That asymmetry is the commonest “DNS is broken on this VPN” report, and it is not a fault in the tunnel. A WireGuard configuration file lists these domains on its <code>DNS</code> line, beside the servers, and importing the file fills them in here. If yours names none, type them, separated by commas, in the order you want them tried.</p>
+<p>Only used when <a href="#wg-dns">DNS Servers</a> is filled in: the search list belongs to the resolvers this tunnel advertises. Exporting the configuration writes them back on the <code>DNS</code> line.</p>
 
 <h2 id="wg-local-lan">Allow local network access</h2>
 <p class="default">Default: off.</p>
@@ -836,6 +836,7 @@ exports that explicitly include secrets; an ordinary export requires pairing aga
 <h2 id="wg-public-key">Peer Public Key</h2>
 <p class="default">Required. From your provider.</p>
 <p>The server peer's public key (a base64 string). WireGuard uses it to identify the server and encrypt to it — there are no usernames or passwords. If it's wrong, the handshake silently fails and nothing connects.</p>
+<p>WireGuard keys are always Curve25519. The protocol fixes that, so there is no stronger kind to ask for; the note under this field says so, and goes away once a <a href="#wg-preshared-key">pre-shared key</a> is stored.</p>
 
 <h2 id="wg-endpoint">Server Address</h2>
 <p class="default">Required.</p>
@@ -1008,7 +1009,7 @@ exports that explicitly include secrets; an ordinary export requires pairing aga
 
 <h2 id="ssh-key-exchange">Key Exchange</h2>
 <p class="default">Default: empty — the engine's built-in preference.</p>
-<p>Which methods may be used to agree the session's encryption keys, as a comma-separated list in OpenSSH's <code>KexAlgorithms</code> syntax. Leave empty for the built-in choice, which already prefers the <strong>post-quantum hybrids</strong> (<code>mlkem768x25519-sha256</code>, <code>sntrup761x25519-sha512</code>) when the server supports them — protection against traffic recorded today being decrypted by future quantum computers.</p>
+<p>Which methods may be used to agree the session's encryption keys, as a comma-separated list in OpenSSH's <code>KexAlgorithms</code> syntax. Leave empty for the built-in choice, which already prefers the <strong>post-quantum hybrids</strong> when the server supports them. The built-in SSH engine puts <code>mlkem1024nistp384-sha384</code> first, with other hybrids available — protection against traffic recorded today being decrypted by future quantum computers.</p>
 <p>Only set this if an administrator gave you an exact list, or to <em>require</em> post-quantum protection by listing only those methods (the connection then fails against servers that can't do it). A list the server doesn't share any method with simply prevents connecting.</p>
 
 <h2 id="ssh-keepalive">Keepalive</h2>
@@ -1131,6 +1132,7 @@ who wants them.</p>
 <p class="default">Default: off — the <code>openconnect</code> command-line tool runs the VPN.</p>
 <p>Carries this VPN with SimpleVPN's own built-in OpenConnect engine, as a full system tunnel, instead of launching the <code>openconnect</code> tool. As a system tunnel it routes the whole Mac by itself, so no <a href="#oc-socks-port">SOCKS proxy</a> is opened and <a href="#oc-system-proxy">Use as System SOCKS Proxy</a> has nothing to do.</p>
 <p>The built-in engine deliberately carries only what it can carry exactly: the server, the realm, a pinned certificate, the sign-in browser and your credentials. Any other setting on this screen — a port, a <a href="#oc-cafile">CA file</a>, a <a href="#oc-client-cert">client certificate</a>, a <a href="#oc-csd-wrapper">host-checker wrapper</a>, a connection proxy, <a href="#oc-compression">compression</a>, <a href="#oc-pfs">PFS</a>, an <a href="#oc-mtu">MTU</a>, a <a href="#oc-reconnect-timeout">timeout</a> or <a href="#oc-extra-args">extra arguments</a> — sends the connection back to the tool, and the editor says so rather than letting the toggle look effective. Silently dropping one of those would connect with weaker settings than you configured.</p>
+<p>The built-in engine needs <strong>TLS 1.2 or later</strong> from the gateway, and there is no setting that lowers that. A gateway that only speaks TLS 1.0 or 1.1 is refused; the right fix is for whoever runs it to update it. The <code>openconnect</code> tool follows its own rules, which you can change with <a href="#oc-extra-args">extra arguments</a>.</p>
 <div class="warn">Newer than the subprocess path. Check it against your own gateway before relying on it.</div>
 
 <h2 id="oc-csd-wrapper">Host-Checker Wrapper</h2>
@@ -1204,6 +1206,7 @@ who wants them.</p>
 <h2 id="oc-extra-args">Extra Arguments</h2>
 <p class="default">Optional.</p>
 <p>Raw OpenConnect command-line flags, one per line, for site-specific needs not covered above (e.g. <code><span class="directive">--no-http-keepalive</span></code>). See <code>man openconnect</code>.</p>
+<p>These go to the <code>openconnect</code> tool only: a VPN with anything here never uses the built-in engine. That includes <code>--allow-insecure-crypto</code>, which lets the tool accept outdated encryption and does nothing to the built-in engine's TLS 1.2 minimum. SimpleVPN won't import a configuration that carries it.</p>
 
 <!-- ══════════════════ Native (IKEv2 / IPsec) ══════════════════ -->
 
@@ -1258,8 +1261,8 @@ who wants them.</p>
 <p>This is a check on the <em>server</em>, which is why it sits under Security rather than beside the address it verifies.</p>
 
 <h2 id="native-encryption">Encryption</h2>
-<p class="default">Default: automatic (macOS negotiates).</p>
-<p>The cipher protecting the IKE and data channels. Leave on Automatic and macOS picks a strong one; set a specific value only if your administrator requires it. AES-256-GCM is a solid modern choice.</p>
+<p class="default">Default: automatic.</p>
+<p>The built-in IKEv2 engine offers AES-256-GCM, SHA-384 and P-384 with ML-KEM-1024 first. It also offers classical proposals for existing gateways. VPNs installed in System Settings use the encryption policy in their installed profile.</p>
 
 <h2 id="native-integrity">Integrity / PRF</h2>
 <p class="default">Default: automatic.</p>
@@ -1267,15 +1270,16 @@ who wants them.</p>
 
 <h2 id="native-dh-group">Diffie-Hellman Group</h2>
 <p class="default">Default: automatic.</p>
-<p>The key-exchange group for setting up the secure channel. Higher numbers are stronger; 19–21 and 31 are elliptic-curve (fast and strong). It must match a group the server offers, or the connection fails.</p>
+<p>The key-exchange group for setting up the secure channel. If your administrator gave you a group, it must match a group the server offers. Group 20 is P-384. A key-strength notice suggests asking your VPN admin to review settings. You can permanently dismiss it for this VPN and key.</p>
 
 <h2 id="native-dpd">Dead Peer Detection</h2>
 <p class="default">Default: Automatic — macOS's own rate, a check every 10 minutes.</p>
 <p>How aggressively to check the server is still reachable so a dropped tunnel is noticed quickly. Higher reacts faster at the cost of a little extra traffic; Off relies on normal timeouts. Automatic leaves the choice to macOS rather than pinning a rate.</p>
 
 <h2 id="native-pfs">Perfect Forward Secrecy</h2>
-<p class="default">Default: off.</p>
-<p>Runs a fresh key exchange when rekeying the data channel, so compromising one key can't decrypt earlier traffic. Turn on if the server requires PFS.</p>
+<p class="default">Default: off — the built-in IKEv2 engine still offers it.</p>
+<p>Runs a fresh key exchange when rekeying the data channel, so compromising one key can't decrypt traffic from before or after it. You don't need to turn this on to get it: the built-in IKEv2 engine always offers an ML-KEM-1024 exchange when it rekeys, and uses it if the gateway accepts. A gateway that doesn't is rekeyed without one.</p>
+<p>Turning this on asks for the exchange to be <em>required</em>, which the built-in engine can't do, so it declines to connect until you turn it off again. For VPNs managed in System Settings, the installed profile controls rekeying.</p>
 
 <h2 id="native-ike-lifetime">Key Lifetime</h2>
 <p class="default">Default: macOS's own — 60 minutes for the sign-in channel, 30 for the data channel.</p>
@@ -1354,6 +1358,7 @@ who wants them.</p>
 <p class="default">Optional.</p>
 <p>The reverse of &ldquo;Use shared networks&rdquo;: offer a network <em>this</em> Mac can reach — typically the LAN it is on — to the other machines, so they can reach it too. Enter networks in address/length form, separated by commas: <code>192.168.1.0/24, 10.0.0.0/8</code>.</p>
 <p>An offer isn&rsquo;t enough on its own: someone has to approve it on the network&rsquo;s admin page before the others will use it.</p>
+<p>If this VPN connected without sharing anything, disconnect and connect it again to start sharing. After that, changes to the list apply while you&rsquo;re connected.</p>
 <div class="warn">Sharing a network exposes everything on it to everyone on your private network. Share the narrowest range that does the job.</div>
 
 <!-- ══════════════════ Proxy Tunnel ══════════════════ -->

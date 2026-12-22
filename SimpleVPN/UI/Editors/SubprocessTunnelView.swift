@@ -537,6 +537,9 @@ struct SubprocessTunnelView: View {
             pinnedHostKeyRow
             row("ssh.key-exchange", text: optionalText(\.sshKexAlgorithms),
                 prompt: "mlkem768x25519-sha256,…")
+            if VPNSecurityBadge.sshPrefersPostQuantum(draft.sshKexAlgorithms ?? "") {
+                VPNSecurityBadges(badges: [.pqcPreferred])
+            }
         }
     }
 

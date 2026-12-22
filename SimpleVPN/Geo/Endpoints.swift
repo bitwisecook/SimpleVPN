@@ -33,7 +33,9 @@ nonisolated enum EndpointScanner {
         var defaultProto: String?
         var openTag: String?
 
-        for rawLine in ovpn.split(separator: "\n", omittingEmptySubsequences: true) {
+        // `isNewline`, not "\n": CRLF is ONE Character in Swift and does not equal "\n",
+        // so a file saved on Windows would be a single line with no servers in it.
+        for rawLine in ovpn.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
 

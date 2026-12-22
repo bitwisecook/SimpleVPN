@@ -16,6 +16,7 @@ import UniformTypeIdentifiers
 struct CertificatesTab: View {
     @Binding var ovpn: String
     let evaluation: ProfileEvaluation?
+    let profileID: String
 
     // In-flight interactions
     @State private var pkcs12Data: Data?
@@ -89,14 +90,31 @@ struct CertificatesTab: View {
                         unreadableRow("The embedded data couldn't be parsed as a certificate.")
                     }
                     ForEach(Array(certs.enumerated()), id: \.offset) { _, cert in
-                        CertificateCard(summary: CertificateSummary(certificate: cert))
+                        let summary = CertificateSummary(certificate: cert)
+                        CertificateCard(summary: summary)
+                        if let advisory = VPNKeyStrengthAdvisory(
+                            algorithm: summary.keyAlgorithm, bits: summary.keyBits,
+                            subject: slot == .ca ? "The certificate authority" : "Your certificate",
+                            profileID: profileID, identity: summary.keyIdentity
+                        ) {
+                            VPNKeyStrengthNotice(advisory: advisory)
+                        }
                     }
                 }
             case .key:
                 if let block = OVPNInline.block(for: slot, in: ovpn) {
-                    PrivateKeyCard(summary: PrivateKeySummary(
+                    let summary = PrivateKeySummary(
                         pem: block.content,
-                        certificatePEM: OVPNInline.block(for: .cert, in: ovpn)?.content))
+                        certificatePEM: OVPNInline.block(for: .cert, in: ovpn)?.content)
+                    PrivateKeyCard(summary: summary)
+                    if summary.matchesCertificate != true,
+                       let advisory = VPNKeyStrengthAdvisory(
+                           algorithm: summary.algorithm, bits: summary.bits,
+                           subject: "Your private key", profileID: profileID,
+                           identity: summary.publicKeyFingerprint ?? ""
+                       ) {
+                        VPNKeyStrengthNotice(advisory: advisory)
+                    }
                 }
             case .tlsKey:
                 if let block = OVPNInline.block(for: slot, in: ovpn) {
@@ -356,14 +374,19 @@ private struct CertificateCard: View {
                 if !subtitle.isEmpty {
                     Text(subtitle).font(.callout).foregroundStyle(.secondary)
                 }
+                VPNSecurityBadges(badges: [
+                    .key(algorithm: summary.keyAlgorithm, bits: summary.keyBits),
+                    .certificateDates(from: summary.notBefore, until: summary.notAfter),
+                ].compactMap { $0 })
             }
             .accessibilityElement(children: .combine)
             if !summary.sans.isEmpty {
                 SANChips(names: summary.sans)
             }
             HStack(spacing: 12) {
-                if let alg = summary.keyAlgorithm, let bits = summary.keyBits {
-                    Label("\(alg) \(bits)", systemImage: "key.horizontal")
+                if let alg = summary.keyAlgorithm,
+                   VPNSecurityBadge.key(algorithm: alg, bits: summary.keyBits) == nil {
+                    Label(alg + (summary.keyBits.map { " \($0)" } ?? ""), systemImage: "key.horizontal")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if let notAfter = summary.notAfter, summary.expiryState == .ok(notAfter) {
@@ -436,6 +459,7 @@ private struct PrivateKeyCard: View {
                     Text(title).font(.body.weight(.semibold))
                     if summary.encrypted { TagBadge(text: "Password-protected", style: .neutral) }
                 }
+                VPNSecurityBadges(badges: [VPNSecurityBadge.key(algorithm: summary.algorithm, bits: summary.bits)].compactMap { $0 })
                 matchLine
             }
             Spacer(minLength: 0)
@@ -452,8 +476,7 @@ private struct PrivateKeyCard: View {
     @ViewBuilder private var matchLine: some View {
         switch summary.matchesCertificate {
         case .some(true):
-            Label("Matches the client certificate", systemImage: "checkmark.circle.fill")
-                .font(.callout).foregroundStyle(.green)
+            VPNSecurityBadges(badges: [.keyMatches])
         case .some(false):
             Label("Doesn't match the client certificate", systemImage: "exclamationmark.triangle.fill")
                 .font(.callout).foregroundStyle(.orange)

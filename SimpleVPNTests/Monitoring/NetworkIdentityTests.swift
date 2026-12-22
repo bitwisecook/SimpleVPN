@@ -13,6 +13,8 @@
 
 import Foundation
 import NetworkExtension
+import Observation
+import Synchronization
 import Testing
 @testable import SimpleVPN
 
@@ -348,7 +350,7 @@ struct NetworkIdentityTests {
     }
 }
 
-@MainActor
+@MainActor @Suite(.serialized)
 struct PublicIPPrivacyTests {
     @Test func clearingConsentDiscardsAnOutstandingLookup() async {
         let (started, report) = AsyncStream<Void>.makeStream()
@@ -373,5 +375,76 @@ struct PublicIPPrivacyTests {
         #expect(monitor.publicIPv4 == nil)
         #expect(monitor.lastUpdated == nil)
         #expect(!monitor.isRefreshing)
+    }
+
+    @Test func onlyArrivingAtConnectedOrDisconnectedCounts() {
+        typealias M = PublicIPMonitor
+        #expect(M.tunnelSettled(from: ["a": .changing], to: ["a": .connected]))
+        #expect(M.tunnelSettled(from: ["a": .changing], to: ["a": .disconnected]))
+        #expect(!M.tunnelSettled(from: ["a": .disconnected], to: ["a": .changing]))
+        #expect(!M.tunnelSettled(from: ["a": .connected], to: ["a": .connected]))
+        #expect(!M.tunnelSettled(from: [:], to: ["a": .disconnected]), "the list loading is not a disconnect")
+        #expect(M.tunnelSettled(from: [:], to: ["a": .connected]))
+        #expect(M.tunnelSettled(from: ["a": .connected], to: [:]))
+        #expect(M.tunnelSettled(from: ["a": .connected, "b": .changing], to: ["a": .connected, "b": .connected]))
+    }
+
+    @Observable final class Tunnels { var phases: [String: PublicIPMonitor.TunnelPhase] = ["a": .disconnected] }
+
+    /// Bounded, so a missing refresh fails the test instead of hanging it.
+    private func eventually(_ condition: () -> Bool) async -> Bool {
+        for _ in 0..<500 {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+
+    @Test func connectingAsksAgainAndDropsTheAnswerFromBefore() async {
+        let service = IPLookupProvider(id: "fixture", name: "Fixture",
+                                      v4URL: URL(string: "https://example.invalid"), v6URL: nil)
+        let (replies, release) = AsyncStream<String>.makeStream()
+        let calls = Mutex(0)
+        let monitor = PublicIPMonitor(lookupService: { service }, fetchAddress: { url in
+            guard url != nil else { return nil }
+            guard calls.withLock({ $0 += 1; return $0 }) == 1 else { return "8.8.8.8" }
+            // The lookup made while connecting: slow, and deaf to cancellation.
+            return await Task.detached {
+                for await address in replies { return address }
+                return nil as String?
+            }.value
+        }, settleDelay: .zero)
+        let previous = PublicIPMonitor.isVPNActive
+        PublicIPMonitor.isVPNActive = { true }   // engaged the whole way through
+        defer { PublicIPMonitor.isVPNActive = previous }
+
+        let tunnels = Tunnels()
+        tunnels.phases["a"] = .changing
+        monitor.watchTunnels { tunnels.phases }
+        let early = Task { await monitor.refresh() }
+        #expect(await eventually { calls.withLock { $0 } == 1 })
+
+        tunnels.phases["a"] = .connected
+        #expect(await eventually { monitor.publicIPv4 == "8.8.8.8" })
+        release.yield("192.0.2.7")
+        release.finish()
+        await early.value
+        #expect(monitor.publicIPv4 == "8.8.8.8", "the answer from before the tunnel must not land")
+        #expect(monitor.homeCountryCode == nil, "connected: this address is not home")
+    }
+
+    @Test func aConnectMakesNoCallWhileLookupsAreOff() async {
+        let calls = Mutex(0)
+        let monitor = PublicIPMonitor(lookupService: { nil }, fetchAddress: { _ in
+            calls.withLock { $0 += 1 }
+            return nil
+        }, settleDelay: .zero)
+        let tunnels = Tunnels()
+        monitor.watchTunnels { tunnels.phases }
+        try? await Task.sleep(for: .milliseconds(50))
+        tunnels.phases["a"] = .connected
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(calls.withLock { $0 } == 0)
+        #expect(monitor.publicIPv4 == nil)
     }
 }

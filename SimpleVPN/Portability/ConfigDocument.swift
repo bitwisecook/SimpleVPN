@@ -466,10 +466,15 @@ nonisolated enum ConfigSecrets {
         "peerPublicKey": "a WireGuard server\u{2019}s own public key, integrity-critical",
     ]
 
+    /// The on/off switch for each password app. Two of them have an app called
+    /// something-password in the middle of the id; the value is still a yes or no.
+    /// Exact ids only: every other `creds.` setting is still judged by its name.
+    static let vendorSwitches = Set(LocalVaultVendor.allCases.map(SignInSourceSettings.enabledSettingID))
+
     /// Is this field's value withheld from the file?
     static func isSecret(_ field: String) -> Bool {
         if secretFields.contains(field) { return true }
-        if reviewedNotSecret[field] != nil { return false }
+        if reviewedNotSecret[field] != nil || vendorSwitches.contains(field) { return false }
         let lower = field.lowercased()
         return suspiciousFragments.contains { lower.contains($0) }
     }

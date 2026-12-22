@@ -438,7 +438,7 @@ extension ProxyTunnelConfig {
 
     /// Parse a comma/newline/space separated list into individual CIDR entries.
     nonisolated static func splitRoutes(_ raw: String) -> [String] {
-        raw.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " || $0 == "\t" })
+        raw.split(whereSeparator: { $0 == "," || $0.isWhitespace })
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
     }
@@ -586,7 +586,7 @@ extension ProxyTunnelConfig {
         if tlsRoutes.isEmpty { return nil }
         guard tlsRoutes.utf8.count <= 32_768 else { return "Keep TLS routes under 32 KiB." }
         var seen = Set<String>()
-        for (i, line) in tlsRoutes.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+        for (i, line) in tlsRoutes.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
             let parts = line.split(whereSeparator: \.isWhitespace)
             if parts.isEmpty { continue }
             guard parts.count == 3, let port = Self.tlsPort(parts[0]), Self.isTLSHost(parts[1]),

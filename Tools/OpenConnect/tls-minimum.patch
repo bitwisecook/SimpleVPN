@@ -1,0 +1,15 @@
+diff --git a/openssl.c b/openssl.c
+--- a/openssl.c
++++ b/openssl.c
+@@ -1896,8 +1896,10 @@ int openconnect_open_https(struct openconnect_info *vpninfo)
+ 			SSL_CTX_set_options(vpninfo->https_ctx, SSL_OP_NO_SSLv2|SSL_OP_NO_SSLv3);
+ #else
+ 		vpninfo->https_ctx = SSL_CTX_new(TLS_client_method());
+ 		if (vpninfo->https_ctx &&
+-		    !SSL_CTX_set_min_proto_version(vpninfo->https_ctx, TLS1_VERSION)) {
++		    !SSL_CTX_set_min_proto_version(vpninfo->https_ctx,
++						  vpninfo->allow_insecure_crypto ?
++						  TLS1_VERSION : TLS1_2_VERSION)) {
+ 			SSL_CTX_free(vpninfo->https_ctx);
+ 			vpninfo->https_ctx = NULL;
+ 		}

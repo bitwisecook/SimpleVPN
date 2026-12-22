@@ -125,7 +125,9 @@ final class PassboltPassphraseStore {
     /// passphrases themselves are never published.
     private(set) var revision = 0
 
-    init() {}
+    @ObservationIgnored private let keychain: RememberedSecretKeychain
+
+    init(keychain: RememberedSecretKeychain = .touchID) { self.keychain = keychain }
 
     /// The keychain account for a server. A SHA-256 of the address rather than the
     /// address itself: a keychain item's account is visible in Keychain Access and
@@ -180,13 +182,13 @@ final class PassboltPassphraseStore {
     /// keychain attributes are not behind the access control, only the data is.
     func isRemembered(server address: String) -> Bool {
         guard !Self.normalize(address).isEmpty else { return false }
-        return BiometricCredentialStore.exists(profile: Self.account(forServer: address))
+        return keychain.exists(Self.account(forServer: address))
     }
 
     /// Remember it behind Touch ID. Writing needs no prompt; only reading does.
     func remember(_ passphrase: PassboltPassphrase, server address: String) throws {
-        try BiometricCredentialStore.save(
-            profile: Self.account(forServer: address),
+        try keychain.save(
+            Self.account(forServer: address),
             .init(username: "", password: passphrase.charactersForKeychainWriteOnly,
                   totpSecret: nil))
         session[Self.normalize(address)] = passphrase
@@ -195,8 +197,15 @@ final class PassboltPassphraseStore {
     }
 
     func forgetRemembered(server address: String) {
-        BiometricCredentialStore.delete(profile: Self.account(forServer: address))
+        keychain.delete(Self.account(forServer: address))
         revision += 1
+    }
+
+    /// Forget it everywhere, this run and the keychain. For a server SimpleVPN no
+    /// longer reads.
+    func forgetEntirely(server address: String) {
+        forgetThisRun(server: address)
+        forgetRemembered(server: address)
     }
 
     // MARK: Getting it back
@@ -231,8 +240,8 @@ final class PassboltPassphraseStore {
                         || error.code == .systemCancel {
             throw CancellationError()
         }
-        let stored = try BiometricCredentialStore.load(
-            profile: Self.account(forServer: address), context: context)
+        let stored = try keychain.load(
+            Self.account(forServer: address), context)
         let passphrase = PassboltPassphrase(stored.password)
         // Cache for the rest of this run: the fingerprint has already been given, and
         // asking again for the same secret in the same session is friction with no

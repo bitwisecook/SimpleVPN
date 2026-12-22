@@ -61,13 +61,13 @@ nonisolated enum EndpointDiscovery {
         let host = normalizedHost(rawHost)
         guard !host.isEmpty else { return [] }
 
-        async let ssh = probeSSH(host: host, port: hintPort ?? 22)
+        async let ssh = probeSSH(host: host, ports: sshPorts(hint: hintPort))
         async let ssl = probeSSLVPN(host: host, ports: sslPorts(hint: hintPort))
         async let ike = probeIKE(host: host)
         async let ovpn = probeOpenVPN(host: host, hintPort: hintPort)
 
         var out: [DiscoveryCandidate] = []
-        if let s = await ssh { out.append(s) }
+        out.append(contentsOf: await ssh)
         out.append(contentsOf: await ssl)
         if let i = await ike { out.append(i) }
         out.append(contentsOf: await ovpn)
@@ -77,23 +77,38 @@ nonisolated enum EndpointDiscovery {
     }
 
     /// Strip a scheme and any :port a user pasted, and drop a trailing slash/path.
-    static func normalizedHost(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let r = s.range(of: "://") { s = String(s[r.upperBound...]) }
-        if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
-        // host:port — but keep IPv6 literals ("[::1]:443" or bare "::1")
-        if !s.hasPrefix("["), s.filter({ $0 == ":" }).count == 1,
-           let colon = s.firstIndex(of: ":") {
-            s = String(s[..<colon])
+    static func normalizedHost(_ raw: String) -> String { splitAddress(raw).host }
+
+    /// The port a user pasted along with the address, wherever it was hiding:
+    /// "host:8443", "https://host:10443/path", "[::1]:443".
+    static func portHint(from raw: String) -> Int? { splitAddress(raw).port }
+
+    /// One parser for both halves, so the host and the port can't disagree about
+    /// where the address ends.
+    private static func splitAddress(_ raw: String) -> (host: String, port: Int?) {
+        var s = Substring(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        if let r = s.range(of: "://") { s = s[r.upperBound...] }
+        s = s.prefix { !"/?#".contains($0) }
+
+        let host: Substring, tail: Substring
+        if s.hasPrefix("["), let close = s.firstIndex(of: "]") {
+            host = s[s.index(after: s.startIndex)..<close]
+            tail = s[s.index(after: close)...]
+        } else if s.count(where: { $0 == ":" }) == 1, let colon = s.firstIndex(of: ":") {
+            (host, tail) = (s[..<colon], s[colon...])
+        } else {
+            (host, tail) = (s, "")   // no port, or a bare IPv6 literal
         }
-        return s.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let port = tail.hasPrefix(":") ? Int(tail.dropFirst()) : nil
+        return (host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
+                port.flatMap { (1...65_535).contains($0) ? $0 : nil })
     }
 
-    static func portHint(from raw: String) -> Int? {
-        let s = raw.trimmingCharacters(in: .whitespaces)
-        guard !s.hasPrefix("["), s.filter({ $0 == ":" }).count == 1,
-              let colon = s.lastIndex(of: ":") else { return nil }
-        return Int(s[s.index(after: colon)...])
+    /// The hint is tried first and never INSTEAD: a pasted ":443" is about the
+    /// web login, and says nothing about whether SSH is on its usual port.
+    static func sshPorts(hint: Int?) -> [Int] {
+        guard let hint, hint != 22 else { return [22] }
+        return [hint, 22]
     }
 
     private static func sslPorts(hint: Int?) -> [Int] {
@@ -103,6 +118,14 @@ nonisolated enum EndpointDiscovery {
     }
 
     // MARK: - SSH
+
+    static func probeSSH(host: String, ports: [Int]) async -> [DiscoveryCandidate] {
+        var found: [DiscoveryCandidate] = []
+        for port in ports {
+            if let c = await probeSSH(host: host, port: port) { found.append(c) }
+        }
+        return found
+    }
 
     /// Ask OpenSSH to connect offering no auth; the server's rejection lists the
     /// methods it *will* accept, and `-v` prints its software version. Nothing is
@@ -273,13 +296,18 @@ nonisolated enum EndpointDiscovery {
 
     /// Send an IKE_SA_INIT and read the responder's chosen proposal + vendor IDs.
     /// Best-effort: a garbage-but-correctly-sized KE is enough for most responders
-    /// to answer with their SA selection; a group mismatch yields INVALID_KE (still
-    /// telling us the group it wants).
+    /// to answer with their SA selection; a refusal (INVALID_KE, NO_PROPOSAL_CHOSEN)
+    /// or a COOKIE challenge proves the gateway is there just as well.
     static func probeIKE(host: String) async -> DiscoveryCandidate? {
         let packet = buildIKESAInit()
-        var reply = await udpExchange(host: host, port: 500, send: packet, timeout: 4)
-        if reply == nil { reply = await udpExchange(host: host, port: 4500, send: packet, timeout: 4) }
-        guard let reply, let parsed = parseIKEResponse(reply) else { return nil }
+        let spi = Data(packet.prefix(8))
+        var parsed = await udpExchange(host: host, port: 500, send: packet, timeout: 4)
+            .flatMap { parseIKEResponse($0, initiatorSPI: spi) }
+        if parsed == nil {
+            parsed = await udpExchange(host: host, port: 4500, send: nonESPMarker + packet, timeout: 4)
+                .flatMap { parseIKEResponse($0, initiatorSPI: spi, nonESPMarked: true) }
+        }
+        guard let parsed else { return nil }
 
         var facts: [String: String] = [:]
         if let e = parsed.encryption { facts["encryption"] = e }

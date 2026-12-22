@@ -4,8 +4,8 @@
 //  PublicIPMonitor.swift
 //  "Where does the internet see me?" for the endpoint map: fetches the public
 //  IPv4/IPv6 addresses, geolocates them via the bundled GeoIP DB, and refreshes
-//  on a timer. Callers also poke refresh() on tunnel status changes so the pin
-//  jumps the moment traffic starts flowing through the VPN. Never touches the
+//  on a timer. watchTunnels() also refreshes when any VPN finishes connecting or
+//  disconnecting, so the pin jumps once traffic changes path. Never touches the
 //  network at init — only when started or refreshed.
 //
 
@@ -65,12 +65,15 @@ final class PublicIPMonitor {
 
     private let lookupService: @MainActor () -> IPLookupProvider?
     private let fetchAddress: @Sendable (URL?) async -> String?
+    private let settleDelay: Duration
 
     init(lookupService: @escaping @MainActor () -> IPLookupProvider? = {
         PublicIPMonitor.lookupEnabled ? PublicIPMonitor.provider : nil
-    }, fetchAddress: @escaping @Sendable (URL?) async -> String? = PublicIPMonitor.fetchIP) {
+    }, fetchAddress: @escaping @Sendable (URL?) async -> String? = PublicIPMonitor.fetchIP,
+       settleDelay: Duration = .seconds(1)) {
         self.lookupService = lookupService
         self.fetchAddress = fetchAddress
+        self.settleDelay = settleDelay
     }
 
     @ObservationIgnored private var lookupTask: Task<Void, Never>?
@@ -202,7 +205,45 @@ final class PublicIPMonitor {
         networkWatch = nil
     }
 
-    /// One lookup per move. The fingerprint is already settled for 700 ms before
+    // MARK: Following the tunnels
+
+    nonisolated enum TunnelPhase: Equatable, Sendable { case connected, disconnected, changing }
+
+    @ObservationIgnored private var tunnelWatch: Task<Void, Never>?
+
+    /// Refresh whenever a VPN ARRIVES at connected or disconnected. App-scoped, not a
+    /// view's job: the menu bar and the map show this address with no VPN's page open.
+    ///
+    /// Arrival is what matters. A lookup made while a VPN is still connecting can answer
+    /// with the address from before it, and nothing asked again once it was up.
+    func watchTunnels(_ phases: @escaping @MainActor @Sendable () -> [String: TunnelPhase]) {
+        tunnelWatch?.cancel()
+        tunnelWatch = Task { [weak self] in
+            var changes = Observations { phases() }.makeAsyncIterator()
+            guard var last = await changes.next() else { return }
+            while let now = await changes.next(), !Task.isCancelled {
+                let arrived = Self.tunnelSettled(from: last, to: now)
+                last = now
+                guard let self else { return }
+                if arrived { self.scheduleNetworkRefresh() }
+            }
+        }
+    }
+
+    /// Did any VPN enter connected or disconnected between these two readings? A VPN
+    /// first seen disconnected is just the list loading; one that vanished while it
+    /// was up has disconnected.
+    nonisolated static func tunnelSettled(from old: [String: TunnelPhase],
+                                          to new: [String: TunnelPhase]) -> Bool {
+        Set(old.keys).union(new.keys).contains { id in
+            let before = old[id] ?? .disconnected, after = new[id] ?? .disconnected
+            return before != after && after != .changing
+        }
+    }
+
+    /// Also discards any lookup in flight: it was asked over the old path, and
+    /// `refresh()` would otherwise join it instead of asking again. One lookup per
+    /// move. The fingerprint is already settled for 700 ms before
     /// it changes, but a hop can produce a fingerprint before DHCP has finished
     /// handing out a usable route — so give it a moment, and collapse a burst of
     /// changes into the last one.
@@ -210,8 +251,8 @@ final class PublicIPMonitor {
     private func scheduleNetworkRefresh() {
         invalidateLookup()
         networkRefreshTask?.cancel()
-        networkRefreshTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+        networkRefreshTask = Task { [weak self, settleDelay] in
+            try? await Task.sleep(for: settleDelay)
             guard !Task.isCancelled else { return }
             await self?.refresh()
         }

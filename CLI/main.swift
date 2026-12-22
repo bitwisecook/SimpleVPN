@@ -111,6 +111,7 @@ final class ControlClient {
             var sent = 0
             while sent < raw.count {
                 let n = Darwin.send(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent, 0)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { fail("SimpleVPN went away mid-request", code: 4) }
                 sent += n
             }
@@ -128,6 +129,7 @@ final class ControlClient {
             }
             var scratch = [UInt8](repeating: 0, count: 16_384)
             let n = scratch.withUnsafeMutableBytes { raw in recv(fd, raw.baseAddress, raw.count, 0) }
+            if n < 0 && errno == EINTR { continue }
             guard n > 0 else { return nil }
             buffer.append(contentsOf: scratch[0..<n])
         }

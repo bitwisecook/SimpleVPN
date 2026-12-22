@@ -104,6 +104,13 @@ struct WireGuardView: View {
                                   problem: publicKeyProblem)
                     }
                     problemLabel(publicKeyProblem)
+                    let peerKey = draft.peerPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if publicKeyProblem == nil,
+                       let advisory = VPNKeyStrengthAdvisory.wireGuardPeer(
+                           publicKey: peerKey, profileID: profileID, hasPresharedKey: hasPresharedKey
+                       ) {
+                        VPNKeyStrengthNotice(advisory: advisory)
+                    }
                     EngineSettingRow(spec: Self.specs["wg.preshared-key"], value: hasPresharedKey) {
                         presharedKeyRows
                     }

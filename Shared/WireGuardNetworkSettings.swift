@@ -91,11 +91,12 @@ nonisolated enum WireGuardNetworkSettings {
         // DNS. wg-quick semantics: a DNS= line makes those servers the
         // resolver for everything (matchDomains "" is NE's catch-all).
         //
-        // SEARCH DOMAINS. `wg-quick` has no field for a search list, which is why
-        // this kind used to set none at all — and a tunnel with no search list
-        // resolves `nas.corp.example` and not `nas`, the single most likely "DNS is
-        // broken" report on it (Docs/Networking.md §4.4). SimpleVPN carries its own
-        // list in the saved config; empty stays empty, so nothing is invented.
+        // SEARCH DOMAINS are the non-IP entries of the same DNS= line, which
+        // `WireGuardConfig.parse` stores apart. Without them a tunnel resolves
+        // `nas.corp.example` and not `nas` (Docs/Networking.md §4.4). Empty stays
+        // empty, so nothing is invented. A profile imported before they were
+        // separated still has them among its servers, so they are separated here too:
+        // NEDNSSettings takes addresses only.
         //
         // Demotion follows the same rule as OpenVPN/OpenConnect now that there is a
         // list to scope to: a tunnel that lost the gateway arbitration keeps its
@@ -103,10 +104,12 @@ nonisolated enum WireGuardNetworkSettings {
         // search domains there is nothing safe to scope to — so it asserts no DNS at
         // all rather than narrowing to a guess. The /32 routes above keep those
         // resolvers reachable either way.
-        if !config.dns.isEmpty {
-            let search = DNSSearchDomains.normalized(config.searchDomains)
+        let servers = config.dns.filter(WireGuardConfig.isIPLiteral)
+        if !servers.isEmpty {
+            let search = DNSSearchDomains.normalized(
+                config.searchDomains + config.dns.filter(WireGuardConfig.isSearchDomain(dnsEntry:)))
             if !suppressDefaultRoute || !search.isEmpty {
-                let dns = NEDNSSettings(servers: config.dns)
+                let dns = NEDNSSettings(servers: servers)
                 if !search.isEmpty { dns.searchDomains = search }
                 dns.matchDomains = suppressDefaultRoute ? search : [""]
                 s.dnsSettings = dns

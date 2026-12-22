@@ -16,6 +16,12 @@
 //  that arrives with its last paragraph missing and no warning is worse than one
 //  that arrives as an attachment.
 //
+//  THE LINK SAYS NOTHING THE PREVIEW DOES NOT. A prefilled link is sharing: the
+//  words are in GitHub's hands the moment the browser opens it. So the description
+//  in it is built from `SharedAnswers`, which can only be made by running the
+//  answers through the report's own scrubber, and it is left out altogether when
+//  the user has taken their words out of the report or rewritten it by hand.
+//
 
 import Foundation
 import AppKit
@@ -49,6 +55,25 @@ enum DiagnosticReportSubmission {
         var needsFile: Bool
     }
 
+    /// The two answers as the report shows them. The ONLY form `prepare` accepts,
+    /// and the only way to make one is through the payload's scrubber — so the raw
+    /// text of the boxes cannot reach the link by a caller forgetting a step.
+    nonisolated struct SharedAnswers: Sendable, Equatable {
+        let whatYouWereDoing: String
+        let whatWentWrong: String
+
+        init(_ answers: DiagnosticReportAnswers, scrubber: SecretScrubber) {
+            // `ReportValue.userText` is how the payload renders these two, so the
+            // words here are the words in the preview, placeholders included.
+            func shared(_ text: String) -> String {
+                ReportValue.userText(text.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .rendered(with: scrubber)
+            }
+            whatYouWereDoing = shared(answers.whatYouWereDoing)
+            whatWentWrong = shared(answers.whatWentWrong)
+        }
+    }
+
     /// Percent-encode strictly (an allow-list), so newlines, `|` and `+` in the
     /// markdown cannot be misread by the query parser.
     static func encode(_ s: String) -> String {
@@ -68,25 +93,28 @@ enum DiagnosticReportSubmission {
 
     /// Build the plan. Pure — `DiagnosticReportSubmissionTests` drives it with an
     /// oversized report and asserts nothing is cut.
+    ///
+    /// `answers` is nil when the user's words are not in the report as SimpleVPN
+    /// built it; the link then carries no description at all.
     static func prepare(_ request: DiagnosticReportRequest,
-                        answers: DiagnosticReportAnswers,
+                        answers: SharedAnswers?,
                         fullReport: String,
                         budget: Int = urlBudget) -> Plan {
         let kindLine = request.kind?.displayName ?? "not specific to one VPN type"
-        let short = """
-            \(answers.whatYouWereDoing.trimmingCharacters(in: .whitespacesAndNewlines))
+        let short = answers.map { answers in """
+            \(answers.whatYouWereDoing)
 
-            **What went wrong:** \(answers.whatWentWrong.trimmingCharacters(in: .whitespacesAndNewlines))
+            **What went wrong:** \(answers.whatWentWrong)
 
             **VPN type:** \(kindLine)
 
             _The full report SimpleVPN assembled is on the clipboard — paste it into the
             "SimpleVPN report" box below._
-            """
+            """ }
 
         var query = "template=\(templateFileName)"
         query += "&title=\(encode(title(request)))"
-        query += "&what-happened=\(encode(short))"
+        if let short { query += "&what-happened=\(encode(short))" }
         query += "&report=\(encode("(paste the report here \u{2014} it\u{2019}s on your clipboard)"))"
         let candidate = "\(Acknowledgements.sourceURL)/issues/new?\(query)"
 
@@ -104,10 +132,18 @@ enum DiagnosticReportSubmission {
         return Plan(
             url: url,
             fullReport: fullReport,
-            explanation: """
-                SimpleVPN will copy the whole report to your clipboard and open a new issue on GitHub \
-                with your description already filled in. Paste the report into the box the form asks \
-                for. Nothing is sent until you press Submit on GitHub.
+            explanation: short == nil
+                ? """
+                SimpleVPN will copy the report above to your clipboard and open a new issue on GitHub, \
+                titled \u{201C}\(title(request))\u{201D}. The description is left empty for you to write, \
+                because you edited the report or left your own words out of it. Paste the report into \
+                the box the form asks for. The issue isn\u{2019}t posted until you press Submit on GitHub.
+                """
+                : """
+                SimpleVPN will copy the report above to your clipboard and open a new issue on GitHub, \
+                titled \u{201C}\(title(request))\u{201D}, with your description already filled in, worded \
+                as it is above. Paste the report into the box the form asks for. The issue isn\u{2019}t \
+                posted until you press Submit on GitHub.
                 """,
             needsFile: false)
     }

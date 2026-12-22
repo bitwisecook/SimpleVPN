@@ -152,7 +152,7 @@ nonisolated extension UserFacingError {
                     .init("If in doubt, re-import the original configuration file your administrator gave you."),
                 ],
                 action: .manageVPNs, category: .configuration,
-                symbol: "seal.slash", technicalDetail: redacted, occurred: occurred)
+                symbol: "xmark.seal.fill", technicalDetail: redacted, occurred: occurred)
 
         case .clientKeyMismatch:
             return UserFacingError(
@@ -185,7 +185,7 @@ nonisolated extension UserFacingError {
                     .init("Don\u{2019}t work around it by turning certificate checks off; an expired certificate and an impersonator look the same from here."),
                 ],
                 category: .configuration,
-                symbol: "checkmark.seal.trianglebadge.exclamationmark.fill",
+                symbol: "exclamationmark.shield.fill",
                 technicalDetail: redacted, occurred: occurred)
 
         case .serverCertificateUntrusted:

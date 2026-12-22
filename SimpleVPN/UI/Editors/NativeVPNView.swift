@@ -453,6 +453,12 @@ struct NativeVPNView: View {
 
     @ViewBuilder private var ikev2CryptoRows: some View {
         Group {
+            if draft.ownedIPsec != nil {
+                VPNSecurityBadges(badges: [.pqcPreferred, .aes256GCMPreferred])
+            } else if let encryption = ProbeIKE.Encryption.from(draft.ikeEncryption),
+                      let badge = VPNSecurityBadge.ikeCipher(id: encryption.transformID, bits: encryption.keyLengthBits) {
+                VPNSecurityBadges(badges: [badge.asPreference])
+            }
             enumRow("native.encryption", $draft.ikeEncryption, [
                 ("", "Automatic"), ("aes256gcm", "AES-256-GCM"), ("aes128gcm", "AES-128-GCM"),
                 ("aes256", "AES-256-CBC"), ("aes128", "AES-128-CBC"), ("chacha20poly1305", "ChaCha20-Poly1305")])
@@ -462,17 +468,23 @@ struct NativeVPNView: View {
                 ("", "Automatic"), ("14", "Group 14 (2048-bit)"), ("15", "Group 15 (3072-bit)"),
                 ("16", "Group 16 (4096-bit)"), ("19", "Group 19 (P-256)"), ("20", "Group 20 (P-384)"),
                 ("21", "Group 21 (P-521)"), ("31", "Group 31 (Curve25519)")])
+            if let advisory = VPNKeyStrengthAdvisory(
+                algorithm: ["19": "EC", "31": "Curve25519"][draft.ikeDHGroup],
+                bits: ["19": 256, "31": 255][draft.ikeDHGroup], subject: "This IKEv2 configuration",
+                profileID: draft.id, identity: "ike-dh-\(draft.ikeDHGroup)"
+            ) {
+                VPNKeyStrengthNotice(advisory: advisory)
+            }
             EngineSettingRow(spec: Self.specs["native.pfs"], value: draft.enablePFS) {
                 Toggle(isOn: $draft.enablePFS) {
                     EngineSettingLabel(spec: Self.specs["native.pfs"], value: draft.enablePFS)
                 }
             }
-            // Apple's API has no "enable PFS" bit: PFS is whether the data channel
-            // gets its OWN Diffie-Hellman group, and it borrows the picker's. On
-            // Automatic there is nothing to borrow, so the code picks Group 14 —
-            // a real choice the picker doesn't show, hence a caveat.
-            if draft.enablePFS && draft.ikeDHGroup.isEmpty {
-                SettingCaveat("With the Diffie-Hellman Group above on Automatic, the data channel rekeys with Group 14 (2048-bit) — Automatic can't be honoured for it. Choose a group above to use that one instead.")
+            // The built-in engine OFFERS a fresh exchange on every rekey but has no
+            // way to insist on one, so `NativeVPNConfig.ownedIPsec` turns a profile
+            // that asks for it away rather than connect with less than it was told.
+            if draft.enablePFS {
+                SettingCaveat("The built-in engine already offers a fresh key exchange each time it rekeys, but it can't insist on one, so it won't connect while this is on. Turn it off to use the built-in engine.")
             }
             // The model has always applied this to BOTH security associations —
             // there was simply no control for it anywhere, so an imported value

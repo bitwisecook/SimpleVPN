@@ -115,7 +115,11 @@ struct SSHConfigImportTests {
         #expect(config.sshCertificateFile == "~/.ssh/id_ed25519-cert.pub")
         #expect(!config.sshExtraOptions.contains("CertificateFile ~/.ssh/id_ed25519-cert.pub"))
         #expect(config.useJumpHost)
-        #expect(config.jumpHost == "bastion")
+        // The jump command never reads ssh's config, so the alias must arrive resolved.
+        #expect(config.jumpHost == "bastion.corp.example")
+        #expect(config.jumpUsername == "jump-user")
+        #expect(config.jumpPort == 2222)
+        #expect(applied.limitations.isEmpty)
         // DynamicForward present → SOCKS mode, but the discovered forwards ride along.
         #expect(config.sshMode == .socks)
         #expect(config.socksPort == 1080)
@@ -134,6 +138,81 @@ struct SSHConfigImportTests {
         #expect(config.jumpUsername == "admin")
         #expect(config.jumpPort == 2022)
         #expect(applied.summary.contains("only the first hop"))
+    }
+
+    @Test func hostNameTokensExpand() {
+        let hosts = SSHConfigImport.parse("""
+        Host web
+            HostName %h.example.net
+        Host odd
+            HostName 100%%h.%h
+        """)
+        #expect(hosts.map(\.effectiveHostName) == ["web.example.net", "100%h.odd"])
+    }
+
+    @Test func proxyJumpNoneMeansConnectDirectly() throws {
+        let host = try #require(SSHConfigImport.parse("""
+        Host direct
+            ProxyJump none
+        Host *
+            ProxyJump bastion
+        """).first)
+        #expect(host.proxyJump == nil && host.jump == nil)
+        #expect(!host.summary.contains("via"))
+        var config = SubprocessTunnelConfig()
+        config.useJumpHost = true
+        config.jumpHost = "old.example"
+        SSHConfigImport.apply(host, to: &config)
+        #expect(!config.useJumpHost)
+    }
+
+    @Test func jumpHostIsResolvedThroughTheConfigAndWhatCannotBeCarriedIsSaid() throws {
+        let host = try #require(SSHConfigImport.parse("""
+        Host inner
+            ProxyJump admin@gate:2022
+        Host gate
+            HostName %h.example.net
+            User ignored
+            Port 22
+            CertificateFile ~/.ssh/gate-cert.pub
+            ProxyJump outer
+        Host *
+            IdentityFile ~/.ssh/shared
+        """).first)
+        var config = SubprocessTunnelConfig()
+        config.jumpHost = "previous.example"
+        config.jumpIdentityFile = "~/.ssh/previous"
+        let applied = SSHConfigImport.apply(host, to: &config)
+        #expect(config.jumpHost == "gate.example.net")
+        #expect(config.jumpUsername == "admin" && config.jumpPort == 2022)   // the hop's own words win
+        #expect(config.jumpIdentityFile == "~/.ssh/shared")
+        #expect(applied.limitations.count == 2)
+        #expect(applied.summary.contains("own jump host outer was not imported"))
+        #expect(applied.summary.contains("certificate was not imported"))
+    }
+
+    @Test func aNewJumpHostDoesNotInheritThePreviousOnesSignIn() {
+        var config = SubprocessTunnelConfig()
+        config.jumpHost = "previous.example"
+        config.jumpUsername = "previous"
+        config.jumpPort = 2200
+        config.jumpIdentityFile = "~/.ssh/previous"
+        var host = SSHConfigHost(alias: "x")
+        host.proxyJump = "ssh://edge.example"
+        SSHConfigImport.apply(host, to: &config)
+        #expect(config.jumpHost == "edge.example")
+        #expect(config.jumpUsername.isEmpty && config.jumpPort == nil && config.jumpIdentityFile.isEmpty)
+    }
+
+    @Test func windowsLineEndingsAreRecognized() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ssh-crlf-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try "# mine\r\nHost x\r\n  HostName x.example\r\n  User alex\r\n".write(to: url, atomically: true, encoding: .utf8)
+        guard case .config(let hosts) = SSHConfigImport.classify(url: url) else {
+            Issue.record("config not recognized")
+            return
+        }
+        #expect(hosts.map(\.effectiveHostName) == ["x.example"] && hosts.first?.user == "alex")
     }
 
     @Test func userHostPortSplitting() {

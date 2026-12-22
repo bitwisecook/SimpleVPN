@@ -589,6 +589,51 @@ nonisolated enum SourceInstanceResolver {
     }
 }
 
+// MARK: - The secrets that belong to a vault
+
+/// The passwords SimpleVPN holds FOR a vault, which have to go when the vault does.
+///
+/// They are keyed by where the vault is (a database's path, a server's address), not
+/// by its id, because five VPNs and two entries reading one database share one
+/// password. So once nothing names that place any more, nothing in the app can find
+/// the secret again — not to use it, and not to offer "Forget" for it.
+@MainActor
+struct SourceInstanceSecrets {
+    var databases: KDBXMasterPasswordStore
+    var servers: PassboltPassphraseStore
+
+    static var live: SourceInstanceSecrets {
+        SourceInstanceSecrets(databases: .shared, servers: .shared)
+    }
+
+    /// The field whose value a vendor's secret is keyed by, or nil for a vendor
+    /// SimpleVPN holds nothing for.
+    static func keyField(for vendor: LocalVaultVendor) -> VendorConfigField? {
+        SignInSourceSettings.instanceFields(for: vendor).first { field in
+            switch (vendor, field.kind) {
+            case (.keePassFile, .vaultFile), (.passbolt, .serverURL): true
+            default: false
+            }
+        }
+    }
+
+    /// Whether two values name the same place, by the rule each store keys on.
+    static func samePlace(_ a: String, _ b: String, vendor: LocalVaultVendor) -> Bool {
+        vendor == .passbolt
+            ? PassboltPassphraseStore.normalize(a) == PassboltPassphraseStore.normalize(b)
+            : a == b
+    }
+
+    func forget(_ place: String, vendor: LocalVaultVendor) {
+        switch vendor {
+        case .keePassFile: databases.forgetEntirely(database: place)
+        case .passbolt: servers.forgetEntirely(server: place)
+        case .onePassword, .keePassXC, .keeper, .bitwarden, .dashlane, .lastPass,
+             .protonPass, .passwordStore: break
+        }
+    }
+}
+
 // MARK: - The store for level 2
 
 /// The live instance lists: read, written, migrated, and MDM-pinned.
@@ -604,13 +649,20 @@ final class SourceInstanceStore {
 
     private let store: UserDefaults
 
+    @ObservationIgnored private let secrets: SourceInstanceSecrets?
+
+    /// Places a vault has been pointed away from whose secrets have not been dealt
+    /// with yet. See `settleReplacedPlaces`.
+    @ObservationIgnored private var replacedPlaces: [LocalVaultVendor: Set<String>] = [:]
+
     /// Bumped on every change, so `@Observable` readers recompute — the values live
     /// in `UserDefaults`, which Observation cannot see into. Same device as
     /// `SignInSourceSettingsStore.revision`, for the same reason.
     private(set) var revision = 0
 
-    init(store: UserDefaults) {
+    init(store: UserDefaults, secrets: SourceInstanceSecrets? = nil) {
         self.store = store
+        self.secrets = secrets
     }
 
     // MARK: Reading
@@ -765,17 +817,48 @@ final class SourceInstanceStore {
         write(list, for: vendor)
     }
 
-    /// Remove one, and its values with it. The CALLER is responsible for warning
+    /// Remove one, and its values with it — including any password SimpleVPN holds for
+    /// it, unless another entry names the same place. The CALLER is responsible for warning
     /// about the VPNs that still name it — see `SignInSourceSteps.removalWarning`.
     func remove(_ id: SourceInstanceID, for vendor: LocalVaultVendor) {
         guard editLockReason(vendor) == nil else { return }
         var list = records(for: vendor)
         guard let index = list.firstIndex(where: { $0.id == id }) else { return }
+        noteReplacedPlace(vendor: vendor, instance: id)
         list.remove(at: index)
         for field in SignInSourceSettings.instanceFields(for: vendor) {
             store.removeObject(forKey: SignInSourceSettings.instanceValueKey(vendor, id, field))
         }
         write(list, for: vendor)
+        settleReplacedPlaces()
+    }
+
+    /// Remember where this vault was, before a write changes that.
+    private func noteReplacedPlace(vendor: LocalVaultVendor, instance: SourceInstanceID) {
+        guard secrets != nil, let field = SourceInstanceSecrets.keyField(for: vendor) else { return }
+        let place = value(vendor: vendor, instance: instance, field: field)
+        if !place.isEmpty { replacedPlaces[vendor, default: []].insert(place) }
+    }
+
+    /// Forget the secret of every place no vault names any more.
+    ///
+    /// Separate from `setValue` because a path field saves on every KEYSTROKE: doing
+    /// this there would throw a remembered password away on the first character of an
+    /// edit that is about to be undone. Whoever owns the field calls this when the
+    /// edit is finished; removing a vault is finished by definition.
+    func settleReplacedPlaces() {
+        guard let secrets, !replacedPlaces.isEmpty else { return }
+        let replaced = replacedPlaces
+        replacedPlaces = [:]
+        for (vendor, places) in replaced {
+            guard let field = SourceInstanceSecrets.keyField(for: vendor) else { continue }
+            let inUse = instances(for: vendor).map { $0.value(for: field) }
+            for place in places where !inUse.contains(where: {
+                SourceInstanceSecrets.samePlace($0, place, vendor: vendor)
+            }) {
+                secrets.forget(place, vendor: vendor)
+            }
+        }
     }
 
     func setValue(_ raw: String, vendor: LocalVaultVendor, instance: SourceInstanceID,
@@ -784,6 +867,10 @@ final class SourceInstanceStore {
               pinnedValue(vendor: vendor, instance: instance, field: field) == nil else { return }
         let key = SignInSourceSettings.instanceValueKey(vendor, instance, field)
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if field.id == SourceInstanceSecrets.keyField(for: vendor)?.id,
+           trimmed != value(vendor: vendor, instance: instance, field: field) {
+            noteReplacedPlace(vendor: vendor, instance: instance)
+        }
         if trimmed.isEmpty {
             store.removeObject(forKey: key)
         } else {
@@ -1070,8 +1157,13 @@ nonisolated enum SignInSourceSteps {
     /// that a setting somewhere else caused it.
     static func removalWarning(vendor: LocalVaultVendor, name: String,
                                usedBy profiles: [String]) -> String {
+        let held = switch vendor {
+        case .keePassFile: ", and any password it holds only for that"
+        case .passbolt: ", and any passphrase it holds only for that"
+        default: ""
+        }
         let head = "Remove \u{201C}\(name)\u{201D}? SimpleVPN forgets where that "
-            + "\(vendor.instanceNoun) is \u{2014} \(vendor.instanceRemovalReassurance)."
+            + "\(vendor.instanceNoun) is\(held) \u{2014} \(vendor.instanceRemovalReassurance)."
         guard !profiles.isEmpty else { return head }
         let list = profiles.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         let named = list.count == 1

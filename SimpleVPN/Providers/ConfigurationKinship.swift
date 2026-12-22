@@ -238,7 +238,9 @@ nonisolated enum ConfigurationKinship {
         let hosts = Set(EndpointScanner.endpoints(in: ovpn).map(\.host).filter { !$0.isEmpty })
         guard !hosts.isEmpty else { return ovpn }
         var lines: [String] = []
-        for rawLine in ovpn.split(separator: "\n", omittingEmptySubsequences: false) {
+        // `isNewline` here and in the two scans below: CRLF is ONE Character in Swift
+        // and does not equal "\n", so a file saved on Windows would be a single line.
+        for rawLine in ovpn.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             // Preserve the original spacing between tokens by rebuilding from the
             // same separator the split used; configuration files are space-separated
             // and nothing here needs to round-trip tabs.
@@ -283,7 +285,7 @@ nonisolated enum ConfigurationKinship {
     static func directives(in ovpn: String) -> [String: [String]] {
         var out: [String: [String]] = [:]
         var insideBlock = false
-        for rawLine in ovpn.split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in ovpn.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("</") { insideBlock = false; continue }
             if line.hasPrefix("<") { insideBlock = true; continue }
@@ -308,7 +310,7 @@ nonisolated enum ConfigurationKinship {
         var out: [String: String] = [:]
         var current: String?
         var body: [String] = []
-        for rawLine in ovpn.split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in ovpn.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("</"), let name = current {
                 out[name] = SHA256Hex.of(Data(body.joined(separator: "\n").utf8))

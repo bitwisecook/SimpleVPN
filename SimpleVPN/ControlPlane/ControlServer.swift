@@ -35,30 +35,66 @@ final class ControlServer: @unchecked Sendable {
     nonisolated(unsafe) private weak var dispatcher: ControlPlaneDispatcher?
 
     /// One accepted client: its read source, partial-line buffer, and (when it
-    /// subscribed) the watch task streaming events back. All fields are guarded
-    /// by the OUTER `lock` — `nonisolated(unsafe)` opts them out of the target's
-    /// MainActor default (member-level, because a class-level `nonisolated`
-    /// wouldn't propagate — the PFRouteMonitor lesson).
+    /// subscribed) the watch task streaming events back. `buffer` and `watchTask`
+    /// are guarded by the OUTER `lock`; everything else is touched only on `queue`.
+    /// `nonisolated(unsafe)` opts them out of the target's MainActor default
+    /// (member-level, because a class-level `nonisolated` wouldn't propagate — the
+    /// PFRouteMonitor lesson).
     private nonisolated final class Connection: @unchecked Sendable {
         let fd: Int32
-        nonisolated(unsafe) var source: DispatchSourceRead?
         nonisolated(unsafe) var buffer = Data()
         nonisolated(unsafe) var watchTask: Task<Void, Never>?
+
+        nonisolated(unsafe) var source: DispatchSourceRead?
+        /// Exists only while the client is slower than we are.
+        nonisolated(unsafe) var writeSource: DispatchSourceWrite?
+        /// Whole frames in order; `sent` bytes of the front are already gone.
+        nonisolated(unsafe) var outbound = Data()
+        nonisolated(unsafe) var sent = 0
+        nonisolated(unsafe) var lastProgress = DispatchTime.now()
+        /// The descriptor outlives BOTH sources: closing it under one of them could
+        /// hand its number to somebody else's file.
+        nonisolated(unsafe) var openSources = 0
+
         init(fd: Int32) { self.fd = fd }
+
+        var pending: Int { outbound.count - sent }
+
+        func sourceCancelled() {
+            openSources -= 1
+            if openSources == 0 { close(fd) }
+        }
+
+        func tearDown() {
+            source?.cancel()
+            source = nil
+            writeSource?.cancel()
+            writeSource = nil
+            outbound = Data()
+            sent = 0
+        }
     }
 
-    nonisolated init() {}
+    /// How long a client may accept nothing at all before it is dropped, and how much
+    /// may wait for it meanwhile. Both bound what one stuck `watch` can cost.
+    private let stallTimeout: DispatchTimeInterval
+    private let maximumPendingBytes: Int
+    nonisolated(unsafe) private var socketPath = ""
+
+    nonisolated init(stallTimeout: DispatchTimeInterval = .seconds(30), maximumPendingBytes: Int = 8 << 20) {
+        self.stallTimeout = stallTimeout
+        self.maximumPendingBytes = maximumPendingBytes
+    }
     deinit { stop() }
 
     // MARK: Lifecycle
 
     /// Bind + listen + accept. Idempotent; safe to call at app launch.
     @MainActor
-    func start(dispatcher: ControlPlaneDispatcher) {
+    func start(dispatcher: ControlPlaneDispatcher, path: String = ControlSocket.path()) {
         lock.lock()
         defer { lock.unlock() }
         guard listenFD < 0 else { return }
-        let path = ControlSocket.path()
         do {
             try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
                                                     withIntermediateDirectories: true,
@@ -93,11 +129,15 @@ final class ControlServer: @unchecked Sendable {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         let onAccept: @Sendable () -> Void = { [weak self] in self?.acceptOne(fd) }
         source.setEventHandler(handler: onAccept)
-        source.setCancelHandler(handler: { close(fd) })
+        // Typed @Sendable: a bare closure here inherits this method's main-actor
+        // isolation and traps when `stop()` runs it on `queue`.
+        let onCancel: @Sendable () -> Void = { close(fd) }
+        source.setCancelHandler(handler: onCancel)
 
         self.dispatcher = dispatcher
         listenFD = fd
         socketLockFD = owner
+        socketPath = path
         acceptSource = source
         source.resume()
     }
@@ -105,7 +145,7 @@ final class ControlServer: @unchecked Sendable {
     nonisolated func stop() {
         let (doomedAccept, doomedConnections): (DispatchSourceRead?, [Int32: Connection]) = lock.withLock {
             if socketLockFD >= 0 {
-                unlink(ControlSocket.path())
+                unlink(socketPath)
                 close(socketLockFD)
                 socketLockFD = -1
             }
@@ -115,7 +155,7 @@ final class ControlServer: @unchecked Sendable {
         doomedAccept?.cancel()
         for (_, c) in doomedConnections {
             c.watchTask?.cancel()
-            c.source?.cancel()
+            queue.async { c.tearDown() }
         }
     }
 
@@ -147,17 +187,18 @@ final class ControlServer: @unchecked Sendable {
         let onRead: @Sendable () -> Void = { [weak self, weak connection] in
             if let connection { self?.readSome(connection) }
         }
-        let onCancel: @Sendable () -> Void = { close(fd) }
+        let onCancel: @Sendable () -> Void = { connection.sourceCancelled() }
         source.setEventHandler(handler: onRead)
         source.setCancelHandler(handler: onCancel)
         connection.source = source
+        connection.openSources = 1
         let active = lock.withLock {
             guard self.listenFD == listenFD else { return false }
             connections[fd] = connection
             return true
         }
-        if !active { source.cancel() }
         source.resume()
+        if !active { connection.tearDown() }
     }
 
     nonisolated private func readSome(_ client: Connection) {
@@ -189,8 +230,9 @@ final class ControlServer: @unchecked Sendable {
             guard connections[client.fd] === client else { return nil }
             return connections.removeValue(forKey: client.fd)
         }
-        doomed?.watchTask?.cancel()
-        doomed?.source?.cancel()
+        guard let doomed else { return }
+        doomed.watchTask?.cancel()
+        queue.async { doomed.tearDown() }
     }
 
     // MARK: Requests (hop to MainActor, reply on `queue`)
@@ -258,18 +300,73 @@ final class ControlServer: @unchecked Sendable {
         let line = payload + Data([0x0A])
         let work: @Sendable () -> Void = { [weak self] in
             guard let self, self.isCurrent(client) else { return }
-            line.withUnsafeBytes { raw in
-                var sent = 0
-                while sent < raw.count {
-                    let n = Darwin.send(client.fd, raw.baseAddress!.advanced(by: sent), raw.count - sent, 0)
-                    if n < 0 && errno == EINTR { continue }
-                    // This is a framed protocol. A slow or disconnected client
-                    // must never receive the next frame appended to a fragment.
-                    guard n > 0 else { self.dropConnection(client); return }
-                    sent += n
-                }
-            }
+            guard client.pending + line.count <= self.maximumPendingBytes else { self.dropConnection(client); return }
+            client.outbound.append(line)
+            // Behind a frame that is still going out, order is the queue's job.
+            if client.writeSource == nil { self.flush(client) }
         }
         queue.async(execute: work)
+    }
+
+    /// Send what the socket will take now and leave the rest for its write source,
+    /// so a slow client delays nobody else. Runs on `queue`.
+    nonisolated private func flush(_ client: Connection) {
+        guard isCurrent(client) else { return }
+        while client.pending > 0 {
+            let n = client.outbound.withUnsafeBytes { raw in
+                Darwin.send(client.fd, raw.baseAddress!.advanced(by: client.sent), client.pending, 0)
+            }
+            if n > 0 {
+                client.sent += n
+                client.lastProgress = .now()
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // Reclaim what has gone, but not on every few-KB step of a long reply.
+                if client.sent > client.outbound.count / 2 {
+                    client.outbound = client.outbound.subdata(in: client.sent..<client.outbound.count)
+                    client.sent = 0
+                }
+                waitUntilWritable(client)
+                return
+            } else {
+                dropConnection(client)
+                return
+            }
+        }
+        client.outbound = Data()
+        client.sent = 0
+        client.writeSource?.cancel()
+        client.writeSource = nil
+    }
+
+    nonisolated private func waitUntilWritable(_ client: Connection) {
+        guard client.writeSource == nil else { return }
+        let source = DispatchSource.makeWriteSource(fileDescriptor: client.fd, queue: queue)
+        let onWritable: @Sendable () -> Void = { [weak self, weak client] in
+            if let client { self?.flush(client) }
+        }
+        let onCancel: @Sendable () -> Void = { client.sourceCancelled() }
+        source.setEventHandler(handler: onWritable)
+        source.setCancelHandler(handler: onCancel)
+        client.openSources += 1
+        client.writeSource = source
+        client.lastProgress = .now()
+        source.resume()
+        checkForStall(client, waiting: source)
+    }
+
+    /// Drop a client that has taken nothing for `stallTimeout`. Slow is fine.
+    nonisolated private func checkForStall(_ client: Connection, waiting source: DispatchSourceWrite) {
+        let deadline = client.lastProgress + stallTimeout
+        let check: @Sendable () -> Void = { [weak self, weak client, weak source] in
+            guard let self, let client, let source, client.writeSource === source else { return }
+            if client.lastProgress + self.stallTimeout <= .now() {
+                self.dropConnection(client)
+            } else {
+                self.checkForStall(client, waiting: source)
+            }
+        }
+        queue.asyncAfter(deadline: deadline, execute: check)
     }
 }

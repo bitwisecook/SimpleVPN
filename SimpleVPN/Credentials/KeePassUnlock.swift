@@ -179,7 +179,9 @@ final class KDBXMasterPasswordStore {
     /// passwords themselves are never published.
     private(set) var revision = 0
 
-    init() {}
+    @ObservationIgnored private let keychain: RememberedSecretKeychain
+
+    init(keychain: RememberedSecretKeychain = .touchID) { self.keychain = keychain }
 
     /// The keychain account for a database. A SHA-256 of the path rather than the
     /// path itself: a keychain item's account is visible in Keychain Access and in
@@ -224,7 +226,7 @@ final class KDBXMasterPasswordStore {
     /// Is there a remembered password for this database? Answered WITHOUT a prompt:
     /// keychain attributes are not behind the access control, only the data is.
     func isRemembered(database path: String) -> Bool {
-        BiometricCredentialStore.exists(profile: Self.account(forDatabase: path))
+        keychain.exists(Self.account(forDatabase: path))
     }
 
     /// Remember it behind Touch ID. Writing needs no prompt; only reading does.
@@ -232,8 +234,8 @@ final class KDBXMasterPasswordStore {
         // The password rides in the existing protected item's `password` field.
         // `username` is deliberately empty: a database has no username, and putting
         // the path there would defeat the point of hashing the account.
-        try BiometricCredentialStore.save(
-            profile: Self.account(forDatabase: path),
+        try keychain.save(
+            Self.account(forDatabase: path),
             .init(username: "", password: password.charactersForKeychainWriteOnly, totpSecret: nil))
         session[path] = password
         revision += 1
@@ -241,8 +243,16 @@ final class KDBXMasterPasswordStore {
     }
 
     func forgetRemembered(database path: String) {
-        BiometricCredentialStore.delete(profile: Self.account(forDatabase: path))
+        keychain.delete(Self.account(forDatabase: path))
         revision += 1
+    }
+
+    /// Forget it everywhere: this run, the keychain, and the note that it was
+    /// refused. For a database SimpleVPN no longer reads.
+    func forgetEntirely(database path: String) {
+        forgetThisRun(database: path)
+        forgetRemembered(database: path)
+        KeePassFileUnlockMemory.shared.clear(database: path)
     }
 
     // MARK: Getting it back
@@ -265,8 +275,8 @@ final class KDBXMasterPasswordStore {
                         || error.code == .systemCancel {
             throw CancellationError()
         }
-        let stored = try BiometricCredentialStore.load(
-            profile: Self.account(forDatabase: path), context: context)
+        let stored = try keychain.load(
+            Self.account(forDatabase: path), context)
         let password = KDBXPassword(stored.password)
         // Cache for the rest of this run: the fingerprint has already been given,
         // and asking again for the same secret in the same session is friction

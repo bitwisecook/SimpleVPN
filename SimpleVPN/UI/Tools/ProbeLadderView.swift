@@ -177,6 +177,10 @@ struct ProbeStepRow: View {
             // swallowed the Details disclosure and the remedy button.
             .accessibilityElement(children: .combine)
             .accessibilityLabel(headerSentence)
+            VPNSecurityBadges(badges: step.securityBadges)
+            ForEach(step.keyStrengthAdvisories) { advisory in
+                VPNKeyStrengthNotice(advisory: advisory)
+            }
             if !step.evidence.isEmpty {
                 DisclosureGroup("Details", isExpanded: $showEvidence) {
                     VStack(alignment: .leading, spacing: 2) {

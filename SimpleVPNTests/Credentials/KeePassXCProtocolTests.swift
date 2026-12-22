@@ -374,7 +374,7 @@ struct KeePassXCMockServerTests {
             timeout: 5)
         let pairName = try #require(paired.id)
         #expect(paired.hash == "cafe0000")
-        first.socket.shutdown()
+        first.socket.close()
 
         // Reconnect: a NEW session (new transport keys) proves the association.
         let second = KeePassXCSession()
@@ -400,7 +400,7 @@ struct KeePassXCMockServerTests {
                                       body: KeePassXCProtocol.GetTOTPRequest(uuid: "u-1"),
                                       timeout: 5)
         #expect(totp.totp == "246810")
-        second.socket.shutdown()
+        second.socket.close()
     }
 
     /// A wrong identification key must be refused as revoked — the trigger for
@@ -418,7 +418,7 @@ struct KeePassXCMockServerTests {
                     id: "NotPaired", key: stranger.publicKey.base64EncodedString()),
                 timeout: 5)
         }
-        session.socket.shutdown()
+        session.socket.close()
     }
 
     /// Locked database: error 1 first, then the unlock broadcast arrives and
@@ -433,12 +433,12 @@ struct KeePassXCMockServerTests {
                                     body: KeePassXCProtocol.GetDatabaseHashRequest(),
                                     timeout: 5, triggerUnlock: true)
         }
-        #expect(session.waitForUnlock(timeout: 5))
+        #expect(try session.waitForUnlock(timeout: 5))
         let hash = try session.request(action: "get-databasehash",
                                        body: KeePassXCProtocol.GetDatabaseHashRequest(),
                                        timeout: 5).hash
         #expect(hash == "cafe0000")
-        session.socket.shutdown()
+        session.socket.close()
     }
 
     /// No socket at the path ⇒ the plain "not running" story, not a hang.
@@ -447,5 +447,74 @@ struct KeePassXCMockServerTests {
         #expect(throws: KeePassXCError.notRunning) {
             try session.open(socketPath: NSTemporaryDirectory() + "kpxc-nowhere.sock")
         }
+    }
+}
+
+// MARK: - A peer that goes away
+
+/// Raw sockets rather than the mock: these are about what happens when there is
+/// nobody left to talk to.
+struct KeePassXCDeadSocketTests {
+
+    /// A connected session and the other end of its socket.
+    private func connected(_ socket: KeePassXCSocket = KeePassXCSocket()) throws
+        -> (session: KeePassXCSession, peer: Int32) {
+        let path = NSTemporaryDirectory() + "kpxc-\(UUID().uuidString.prefix(8)).sock"
+        let listener = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(listener); unlink(path) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: Array(path.utf8)) }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        try #require(bound == 0 && listen(listener, 1) == 0)
+        let session = KeePassXCSession(socket: socket)
+        try session.socket.connect(path: path)
+        let peer = accept(listener, nil, nil)
+        try #require(peer >= 0)
+        return (session, peer)
+    }
+
+    @Test func aPeerThatQuitEndsTheWaitAtOnce() throws {
+        let (session, peer) = try connected()
+        defer { session.socket.close() }
+        close(peer)
+        let started = ContinuousClock.now
+        #expect(throws: KeePassXCError.self) { _ = try session.waitForUnlock(timeout: 10) }
+        #expect(ContinuousClock.now - started < .seconds(5))
+    }
+
+    @Test func aQuietPeerIsWaitedForUntilTheDeadline() throws {
+        let (session, peer) = try connected()
+        defer { session.socket.close(); close(peer) }
+        #expect(try session.waitForUnlock(timeout: 0.3) == false)
+    }
+
+    @Test func cancellingEndsTheWaitAndSaysItWasCancelled() throws {
+        let socket = KeePassXCSocket()
+        let (session, peer) = try connected(socket)
+        defer { socket.close(); close(peer) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { socket.cancel() }
+        let started = ContinuousClock.now
+        #expect(throws: CancellationError.self) { _ = try session.waitForUnlock(timeout: 10) }
+        #expect(ContinuousClock.now - started < .seconds(5))
+    }
+
+    /// Giving up while another conversation has the queue.
+    @Test func aConversationCancelledBeforeItStartsNeverStarts() {
+        let socket = KeePassXCSocket()
+        socket.cancel()
+        #expect(throws: CancellationError.self) { try connected(socket) }
+    }
+
+    /// Without SO_NOSIGPIPE this does not fail: it kills the test process.
+    @Test func writingToAPeerThatQuitIsAnErrorAndNotASignal() throws {
+        let (session, peer) = try connected()
+        defer { session.socket.close() }
+        close(peer)
+        #expect(throws: KeePassXCError.self) { try session.socket.send(Data("fixture".utf8)) }
     }
 }

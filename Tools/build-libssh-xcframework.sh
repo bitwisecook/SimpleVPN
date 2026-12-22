@@ -36,8 +36,8 @@ FIDO2_TARBALL_SHA256="ace062d14a482ff9325410ff63d06c8b5fe87e79ebc18dda07add2bc01
 # libcbor is a libfido2 dependency and Homebrew ships it dylib-only, so it is built
 # STATIC from source here. Pinned by tag AND by the tarball's SHA-256, exactly like
 # the libssh tarball above — the hash is the pin.
-CBOR_PIN="v0.15.1"
-CBOR_TARBALL_SHA256="c91d9ecbb5c85a019a0529350e5fc6c9b93375f39ae16b337059ca4fa520bc53"
+CBOR_PIN="v0.15.2"
+CBOR_TARBALL_SHA256="e11834e757f856d28a4a576611cf6fc3c8cdbcc8be0398900bebe700dbf17008"
 MIN=26.0
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -168,6 +168,23 @@ fi
 rm -rf "$WORK"; mkdir -p "$WORK"
 tar -xf "$TARBALL" -C "$WORK" --strip-components=1
 
+# Prefer P-384 + ML-KEM-1024 when both SSH peers implement it. Preserve the
+# upstream list on builds without that group, and let explicit lists override it.
+patch -d "$WORK" -p1 <<'PATCH'
+--- a/src/kex.c
++++ b/src/kex.c
+@@ -108,7 +108,7 @@
+ #ifdef HAVE_MLKEM1024
+-#define HYBRID_MLKEM "mlkem768x25519-sha256," \
+-                     "mlkem768nistp256-sha256," \
+-                     "mlkem1024nistp384-sha384,"
++#define HYBRID_MLKEM "mlkem1024nistp384-sha384," \
++                     "mlkem768x25519-sha256," \
++                     "mlkem768nistp256-sha256,"
+ #else
+ #define HYBRID_MLKEM "mlkem768x25519-sha256," \
+                      "mlkem768nistp256-sha256,"
+PATCH
 
 # tun@openssh.com channel-open: OpenSSH's net-tunnel (-w) channel type. libssh has
 # no public API for arbitrary channel types (its channel_open() is static), so a

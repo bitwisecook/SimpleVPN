@@ -33,6 +33,7 @@ nonisolated struct ProbeTLSResult: Sendable {
     var chainDER: [Data] = []
     var negotiatedProtocol: String?
     var negotiatedCiphersuite: String?
+    var cipherBadge: VPNSecurityBadge?
     /// The VPN asked us for a client certificate during the handshake.
     var clientCertificateRequested = false
     /// First chunk of an HTTP response, when `httpRequest` was supplied.
@@ -92,7 +93,7 @@ nonisolated enum ProbeTLS {
                         let sec = md.securityProtocolMetadata
                         box.setNegotiated(
                             protocolName: name(for: sec_protocol_metadata_get_negotiated_tls_protocol_version(sec)),
-                            ciphersuite: String(describing: sec_protocol_metadata_get_negotiated_tls_ciphersuite(sec)))
+                            ciphersuite: sec_protocol_metadata_get_negotiated_tls_ciphersuite(sec))
                     }
                     guard let httpRequest else {
                         once.fire { cont.resume() }
@@ -175,10 +176,11 @@ nonisolated enum ProbeTLS {
             result.tcpConnected = true   // a certificate means TCP already worked
         }
         func setChallenged() { lock.lock(); result.clientCertificateRequested = true; lock.unlock() }
-        func setNegotiated(protocolName: String, ciphersuite: String) {
+        func setNegotiated(protocolName: String, ciphersuite: tls_ciphersuite_t) {
             lock.lock(); defer { lock.unlock() }
             result.negotiatedProtocol = protocolName
-            result.negotiatedCiphersuite = ciphersuite
+            result.negotiatedCiphersuite = String(describing: ciphersuite)
+            result.cipherBadge = VPNSecurityBadge.tlsCipher(ciphersuite.rawValue)
         }
         func setHead(_ s: String) { lock.lock(); result.httpHead = s; lock.unlock() }
         func setFailure(_ s: String) {

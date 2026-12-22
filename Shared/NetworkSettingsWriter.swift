@@ -15,12 +15,16 @@ nonisolated final class NetworkSettingsWriter: @unchecked Sendable {
         case base(NEPacketTunnelNetworkSettings?)
         case dns(DNSApplyRequest?)
         case routes(RouteApplyRequest)
+        case bypass(Bool)
     }
 
     private struct Configuration {
         var base: NEPacketTunnelNetworkSettings?
         var dns: DNSApplyRequest?
         var routes: RouteApplyRequest?
+        /// Paused with traffic outside the VPN. Everything above is still composed,
+        /// checked and kept; only what macOS is given loses its routes and DNS.
+        var bypass = false
     }
 
     private final class Job: @unchecked Sendable {
@@ -35,6 +39,9 @@ nonisolated final class NetworkSettingsWriter: @unchecked Sendable {
 
     private final class Installation: @unchecked Sendable {
         let configuration: Configuration
+        /// The composed settings: the role this tunnel holds, paused or not.
+        let composed: NEPacketTunnelNetworkSettings?
+        /// What macOS is given.
         let settings: NEPacketTunnelNetworkSettings?
 
         init?(_ configuration: Configuration) {
@@ -44,7 +51,8 @@ nonisolated final class NetworkSettingsWriter: @unchecked Sendable {
             if let routes = configuration.routes, let settings { routes.apply(to: settings) }
             if let settings, configuration.dns != nil || configuration.routes?.prefixes != nil,
                !NetworkSettingsWriter.keepResolverRoutes(in: settings, base: configuration.base) { return nil }
-            self.settings = settings
+            composed = settings
+            self.settings = configuration.bypass ? NetworkSettingsWriter.withoutTraffic(settings) : settings
         }
     }
     private let queue = DispatchQueue(label: "com.bragi0.SimpleVPN.network-settings")
@@ -77,6 +85,14 @@ nonisolated final class NetworkSettingsWriter: @unchecked Sendable {
 
     func applyRoutes(_ request: RouteApplyRequest, completion: @escaping (Error?) -> Void) {
         enqueue(Job(.routes(request), completion))
+    }
+
+    /// Take this tunnel's routes, DNS and proxy out of the system (true) or put them
+    /// back (false). While it is on, engine updates and overrides are kept and applied
+    /// when it goes off; none of them can put a route back early. Turning it off is
+    /// remembered even if the apply fails, so the next update restores the tunnel.
+    func setBypass(_ on: Bool, completion: @escaping (Error?) -> Void) {
+        enqueue(Job(.bypass(on), completion))
     }
 
     private func enqueue(_ job: Job) {
@@ -133,6 +149,10 @@ nonisolated final class NetworkSettingsWriter: @unchecked Sendable {
             if next.base == nil { problem = "No tunnel settings to update." }
             if !request.isValid { problem = "Invalid route prefix." }
             next.routes = request
+        case .bypass(let on):
+            if next.base == nil { problem = "No tunnel settings to update." }
+            next.bypass = on
+            if !on { configuration.bypass = false }
         }
         if let problem {
             job.completion(Self.problem(problem))
@@ -150,7 +170,7 @@ nonisolated final class NetworkSettingsWriter: @unchecked Sendable {
                 guard self.active === job, !self.poisoned else { return }
                 if error == nil {
                     self.configuration = owned.configuration
-                    self.confirmed = owned.settings
+                    self.confirmed = owned.composed
                     self.revision += 1
                 }
                 self.active = nil
@@ -177,6 +197,8 @@ nonisolated final class NetworkSettingsWriter: @unchecked Sendable {
         let read = {
             var out = sample
             out.settingsRevision = self.revision
+            // Paused, this is the role the tunnel holds and takes back on resume.
+            // Reporting the empty routes would make the app re-assert it every second.
             out.effectiveDefaultOwned = Self.ownsDefault(self.confirmed)
             out.advertisedPrefixes = Self.prefixes(self.configuration.base)
             if let dns = self.configuration.base?.dnsSettings {
@@ -195,6 +217,24 @@ nonisolated final class NetworkSettingsWriter: @unchecked Sendable {
         result.ipv6Settings = result.ipv6Settings?.copy() as? NEIPv6Settings
         result.dnsSettings = result.dnsSettings?.copy() as? NEDNSSettings
         result.proxySettings = result.proxySettings?.copy() as? NEProxySettings
+        return result
+    }
+
+    /// Addresses and MTU only: an interface that attracts no traffic.
+    private static func withoutTraffic(_ source: NEPacketTunnelNetworkSettings?) -> NEPacketTunnelNetworkSettings? {
+        guard let result = source.flatMap(snapshot) else { return nil }
+        if let ipv4 = result.ipv4Settings {
+            ipv4.includedRoutes = []
+            ipv4.excludedRoutes = []
+            result.ipv4Settings = ipv4
+        }
+        if let ipv6 = result.ipv6Settings {
+            ipv6.includedRoutes = []
+            ipv6.excludedRoutes = []
+            result.ipv6Settings = ipv6
+        }
+        result.dnsSettings = nil
+        result.proxySettings = nil
         return result
     }
 

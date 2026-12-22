@@ -28,6 +28,15 @@ struct EndpointScannerTests {
         ])
     }
 
+    /// CRLF is ONE Character in Swift and is not equal to "\n".
+    @Test func aFileSavedOnWindowsHasTheSameServers() {
+        let lf = "client\nport 1197\n\nremote a.example.org\n<ca>\nremote inside.example.org\n</ca>\n"
+            + "remote b.example.org 443 tcp\n"
+        let crlf = lf.replacingOccurrences(of: "\n", with: "\r\n")
+        #expect(EndpointScanner.endpoints(in: crlf) == EndpointScanner.endpoints(in: lf))
+        #expect(EndpointScanner.endpoints(in: crlf).map(\.host) == ["a.example.org", "b.example.org"])
+    }
+
     @Test func topLevelPortAndProtoAreDefaults() {
         // Order-independent, exactly like OpenVPN itself.
         let ovpn = """
@@ -108,5 +117,14 @@ struct EndpointScannerTests {
     @Test func emptyAndIrrelevantProfilesYieldNothing() {
         #expect(EndpointScanner.endpoints(in: "").isEmpty)
         #expect(EndpointScanner.endpoints(in: "client\ndev tun\nnobind").isEmpty)
+    }
+}
+
+struct ProfileTextFactsLineEndingTests {
+    @Test func aFileSavedOnWindowsReportsTheSameFacts() {
+        let crlf = "client\r\ncomp-lzo\r\npkcs11-id fixture\r\n<tls-crypt>\r\nx\r\n</tls-crypt>\r\ncert c.pem\r\n"
+        let facts = ProfileEvaluation.textFacts(in: crlf)
+        #expect(facts.compression && facts.tlsAuth && facts.clientCert)
+        #expect(ProfileEvaluation.pkcs11Directives(in: crlf) == ["pkcs11-id"])
     }
 }

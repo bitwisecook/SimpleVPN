@@ -3,7 +3,8 @@
 #
 # The guided report form. SimpleVPN ▸ Help ▸ "Report a Problem…" — and the
 # "Untested" banner's report link — open this form with `title` and
-# `what-happened` pre-filled, and put the assembled report on the clipboard for
+# (unless the user edited the report or left their words out of it) `what-happened`
+# pre-filled, and put the assembled report on the clipboard for
 # the `report` box.
 #
 # FIELD IDS HERE ARE LOAD-BEARING. `DiagnosticReportSubmission` names them
@@ -29,7 +30,9 @@ body:
     id: what-happened
     attributes:
       label: What you were doing, and what went wrong
-      description: Pre-filled from the dialog in SimpleVPN. Change anything you like.
+      description: >
+        Pre-filled from the dialog in SimpleVPN, unless you edited the report or
+        left your own words out of it. Change anything you like.
     validations:
       required: true
 

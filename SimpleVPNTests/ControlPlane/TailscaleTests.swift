@@ -122,6 +122,13 @@ struct TailscaleConfigTests {
         #expect(!none.redactedJSONString().contains("redacted"))
     }
 
+    /// The Go twin is TestSharingFirstNetworkNeedsReconnect in contract_test.go.
+    @Test func sharingAFirstNetworkAsksForAReconnect() {
+        #expect(TailscalePrefsPatch.needsReconnect(engineReply: #"{"ok":true,"needsReconnect":true}"#))
+        #expect(!TailscalePrefsPatch.needsReconnect(engineReply: #"{"ok":true}"#))
+        #expect(!TailscalePrefsPatch.needsReconnect(engineReply: "not json"))
+    }
+
     @Test func prefsPatchOmitsUnsetFields() throws {
         let patch = TailscalePrefsPatch(acceptDNS: false)
         let obj = try #require(try JSONSerialization.jsonObject(with: Data(patch.jsonString().utf8)) as? [String: Any])

@@ -11,6 +11,7 @@
 
 import SwiftUI
 import AppKit
+import NetworkExtension
 import Sparkle
 
 /// Settings keys: which of the app's two icons exist. Both default ON. The
@@ -242,6 +243,32 @@ struct SimpleVPNApp: App {
                         vpn?.isEngaged(id: id) ?? false
                     }
                     publicIP.startMonitoring()          // launch + every ~5 min
+                    publicIP.watchTunnels { [weak vpn, weak nativeVPN, weak tunnelManager, weak tunnels] in
+                        func phase(_ status: NEVPNStatus) -> PublicIPMonitor.TunnelPhase {
+                            switch status {
+                            case .connected: .connected
+                            case .connecting, .reasserting, .disconnecting: .changing
+                            default: .disconnected
+                            }
+                        }
+                        // `status(for:)` rather than each engine's own status, so a VPN
+                        // carried by a shared interface counts too.
+                        var phases: [String: PublicIPMonitor.TunnelPhase] = [:]
+                        for profile in vpn?.profiles ?? [] {
+                            phases[profile.id] = phase(vpn?.displayStatus(for: profile.id) ?? profile.status)
+                        }
+                        for config in nativeVPN?.configs ?? [] {
+                            phases[config.id] = phase(nativeVPN?.status(for: config.id) ?? .disconnected)
+                        }
+                        for config in tunnels?.tunnels ?? [] {
+                            phases[config.id] = switch tunnelManager?.status(config.id) {
+                            case .connected: .connected
+                            case .connecting: .changing
+                            case .disconnected, .failed, nil: .disconnected
+                            }
+                        }
+                        return phases
+                    }
                     if VPNController.permitsLiveCredentialBrokers { controlServer.start(dispatcher: control) }
                     vpn.routes.startMonitoring()        // PF_ROUTE default-route drift watch
                     vpn.dns.startMonitoring()           // SCDynamicStore DNS drift watch

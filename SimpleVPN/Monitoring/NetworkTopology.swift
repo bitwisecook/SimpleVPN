@@ -4,7 +4,7 @@
 //  NetworkTopology.swift
 //  Live picture of the Mac's network stack for the railroad diagram: every
 //  interface (Wi-Fi, Ethernet, USB dongles, VM networks, this and other VPNs)
-//  with addresses and LIVE per-interface byte counters (getifaddrs link data),
+//  with addresses and LIVE per-interface byte counters (64-bit interface MIB),
 //  plus the IPv4 routing table (netstat -rn) classified with the tunnel
 //  heuristics: private space / routes pushed at us → the far side of a tunnel;
 //  a default route → internet egress, whether full- or split-tunnel.
@@ -50,6 +50,11 @@ nonisolated struct NetInterface: Identifiable, Sendable, Equatable {
     /// In use = up and holding an address. macOS keeps many idle system `utun`
     /// devices (iCloud/Handoff/other apps) with no address — those are noise.
     var inUse: Bool { isUp && (!ipv4.isEmpty || !ipv6.isEmpty) }
+
+    /// Whether its throughput is worth keeping. A guest tap never has an address of
+    /// its own (the subnet is on the bridge), so `inUse` alone would leave every
+    /// virtual machine's traffic unrecorded and its chart permanently blank.
+    var recordsTraffic: Bool { inUse || (isUp && kind == .virtualMachine) }
 
     /// A Tailscale interface carries a 100.64.0.0/10 (CGNAT) address.
     var isTailscale: Bool {
@@ -354,8 +359,8 @@ final class TopologyMonitor {
             if let c = counters[name], let prev = previousCounters[name] {
                 let dt = now.timeIntervalSince(prev.at)
                 if dt > 0.05 {
-                    interfaces[i].inRate = max(0, Double(c.in &- prev.in) / dt)
-                    interfaces[i].outRate = max(0, Double(c.out &- prev.out) / dt)
+                    interfaces[i].inRate = Self.byteRate(from: prev.in, to: c.in, seconds: dt)
+                    interfaces[i].outRate = Self.byteRate(from: prev.out, to: c.out, seconds: dt)
                 }
             }
         }
@@ -364,12 +369,12 @@ final class TopologyMonitor {
         // Per-interface rolling history, so every interface (physical AND each VPN)
         // can be graphed, not just the tunnel the app happens to own. Kept here
         // because this is the one place already sampling link counters at 1 Hz.
-        for i in interfaces where i.inUse {
+        for i in interfaces where i.recordsTraffic {
             history[i.name, default: TrafficHistory()]
                 .record(inRate: i.inRate, outRate: i.outRate, at: now)
         }
         // Drop interfaces that went away, so the UI doesn't graph ghosts.
-        let live = Set(interfaces.filter(\.inUse).map(\.name))
+        let live = Set(interfaces.filter(\.recordsTraffic).map(\.name))
         for k in history.keys where !live.contains(k) { history[k] = nil }
 
         // Only publish when something actually changed, so idle ticks don't
@@ -385,7 +390,32 @@ final class TopologyMonitor {
         refreshGuestsIfNeeded(interfaces: interfaces, neighbours: neighbours)
     }
 
-    // MARK: getifaddrs (addresses + link byte counters)
+    /// Bytes per second between two readings. A counter that went DOWN was reset
+    /// (the interface was torn down and recreated), so nothing can be said about
+    /// that interval; a wrapping subtraction would report about 18 exabytes a second.
+    nonisolated static func byteRate(from previous: UInt64, to current: UInt64,
+                                     seconds: TimeInterval) -> Double {
+        guard current >= previous, seconds > 0 else { return 0 }
+        return Double(current - previous) / seconds
+    }
+
+    // MARK: getifaddrs (addresses) + interface MIB (link byte counters)
+
+    /// The full 64-bit byte counters of one interface.
+    ///
+    /// The interface MIB, because the two better-known sources wrap at 4 GiB:
+    /// `getifaddrs` hands out the 32-bit `if_data`, and for a process without
+    /// Apple's private entitlement the kernel truncates the "64-bit"
+    /// `NET_RT_IFLIST2` values to 32 bits as well (measured on macOS 27).
+    nonisolated static func byteCounters(interfaceIndex: UInt32) -> (in: UInt64, out: UInt64)? {
+        var mib = [CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA,
+                   Int32(bitPattern: interfaceIndex), IFDATA_GENERAL]
+        var data = ifmibdata()
+        var size = MemoryLayout<ifmibdata>.size
+        guard sysctl(&mib, u_int(mib.count), &data, &size, nil, 0) == 0,
+              size == MemoryLayout<ifmibdata>.size else { return nil }
+        return (in: data.ifmd_data.ifi_ibytes, out: data.ifmd_data.ifi_obytes)
+    }
 
     /// The live interface list, on demand and independent of the poll.
     ///
@@ -451,10 +481,8 @@ final class TopologyMonitor {
                 inet_ntop(AF_INET6, &addr.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN))
                 byName[name]?.ipv6.append(String(cBuffer: buf))
             case AF_LINK:
-                if let dataPtr = ifa.ifa_data {
-                    let data = dataPtr.assumingMemoryBound(to: if_data.self).pointee
-                    counters[name] = (in: UInt64(data.ifi_ibytes), out: UInt64(data.ifi_obytes))
-                }
+                let index = UnsafeRawPointer(sa).loadUnaligned(as: sockaddr_dl.self).sdl_index
+                counters[name] = Self.byteCounters(interfaceIndex: UInt32(index))
             default:
                 break
             }
@@ -471,7 +499,7 @@ final class TopologyMonitor {
         // is built from exactly that list, so "2 guests running" could only ever read
         // "0 guests running" on a real machine, however many were up. Keeping them is
         // also what makes a PER-GUEST throughput series possible at all: every packet
-        // a guest sends crosses its own tap, and the tap carries `if_data` counters.
+        // a guest sends crosses its own tap, and the tap has byte counters of its own.
         //
         // Safe for everything already written: `inUse` is unchanged
         // (`isUp && has an address`), so it is still false for an addressless tap and

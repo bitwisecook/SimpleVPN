@@ -11,6 +11,17 @@
 
 import Foundation
 
+/// The first hop of a ProxyJump, as ssh would resolve it: the hop is itself looked up
+/// in the config, because the connection we make never reads that file.
+nonisolated struct SSHJumpHost: Sendable, Equatable {
+    var hostName: String
+    var user: String? = nil
+    var port: Int? = nil
+    var identityFile: String? = nil
+    /// What the hop's own entry asks for that a jump host here has no setting for.
+    var limitations: [String] = []
+}
+
 /// One host alias from an OpenSSH client config, with its EFFECTIVE settings:
 /// every `Host` block whose pattern matches the alias contributes, scalars are
 /// first-value-wins and list keywords accumulate — the same semantics ssh uses,
@@ -23,6 +34,8 @@ nonisolated struct SSHConfigHost: Sendable, Equatable, Identifiable {
     var identityFiles: [String] = []     // in config order, ~ preserved
     var certificateFiles: [String] = []
     var proxyJump: String? = nil         // full chain as written ("a,b,c")
+    var jump: SSHJumpHost? = nil         // its first hop, resolved through the config
+    var connectsDirectly = false         // "ProxyJump none": an instruction, not an absence
     var localForwards: [String] = []     // "listen:dest" as written, e.g. "8080:internal:80"
     var remoteForwards: [String] = []
     var dynamicForwards: [Int] = []      // -D ports
@@ -94,15 +107,61 @@ nonisolated enum SSHConfigImport {
 
         // Pass 2: effective config per alias, ssh semantics (first value wins,
         // list keywords accumulate, negated patterns veto a block).
-        return aliases.map { alias in
+        func effective(_ alias: String) -> SSHConfigHost {
             var host = SSHConfigHost(alias: alias)
             for block in blocks where matches(alias: alias, patterns: block.patterns) {
                 for (key, value) in block.options {
                     apply(key: key, value: value, to: &host)
                 }
             }
+            host.hostName = host.hostName.map { expandHostName($0, alias: alias) }
+            // Resolved last: "none" has to win over a later wildcard's jump host first.
+            if host.proxyJump?.lowercased() == "none" {
+                host.proxyJump = nil
+                host.connectsDirectly = true
+            }
             return host
         }
+        return aliases.map { alias in
+            var host = effective(alias)
+            if let written = host.proxyJump.flatMap(firstHop) {
+                let hop = effective(written.host)
+                var jump = SSHJumpHost(hostName: hop.effectiveHostName, user: written.user ?? hop.user,
+                                       port: written.port ?? hop.port, identityFile: hop.identityFiles.first)
+                if let further = hop.proxyJump {
+                    jump.limitations.append("\(written.host)\u{2019}s own jump host \(further) was not imported")
+                }
+                if !hop.certificateFiles.isEmpty {
+                    jump.limitations.append("\(written.host)\u{2019}s certificate was not imported")
+                }
+                if hop.identityFiles.count > 1 {
+                    jump.limitations.append("only the first of \(written.host)\u{2019}s \(hop.identityFiles.count) keys is used")
+                }
+                host.jump = jump
+            }
+            return host
+        }
+    }
+
+    /// The tokens ssh allows in HostName: `%h` is the name as given, `%%` a percent.
+    private static func expandHostName(_ value: String, alias: String) -> String {
+        var out = "", rest = value[...]
+        while let percent = rest.firstIndex(of: "%") {
+            out += rest[..<percent]
+            let tail = rest[percent...]
+            if tail.hasPrefix("%h") { out += alias }
+            else if tail.hasPrefix("%%") { out += "%" }
+            else { out += tail.prefix(2) }
+            rest = tail.dropFirst(2)
+        }
+        return out + rest
+    }
+
+    /// A jump chain's first hop. ssh also accepts each hop as an `ssh://` address.
+    private static func firstHop(_ chain: String) -> (user: String?, host: String, port: Int?)? {
+        guard var hop = chain.split(separator: ",").first.map({ $0.trimmingCharacters(in: .whitespaces) }) else { return nil }
+        if hop.lowercased().hasPrefix("ssh://") { hop = String(hop.dropFirst(6)) }
+        return hop.isEmpty ? nil : splitUserHostPort(hop)
     }
 
     /// "Key value", "Key=value", quoted values, comments. Returns lowercased key.
@@ -195,6 +254,9 @@ nonisolated enum SSHConfigImport {
     /// What an apply changed, for the "here's what I did" summary line.
     struct Applied: Sendable, Equatable {
         var notes: [String] = []
+        /// The notes that say something was left behind. A caller that shows nothing
+        /// else must still show these: the tunnel may not connect without them.
+        var limitations: [String] = []
         var summary: String { notes.joined(separator: ", ") }
     }
 
@@ -224,20 +286,29 @@ nonisolated enum SSHConfigImport {
             let opt = "CertificateFile \(cert)"
             if !config.sshExtraOptions.contains(opt) { config.sshExtraOptions.append(opt) }
         }
-        if let jump = host.proxyJump {
+        if let chain = host.proxyJump,
+           let jump = host.jump ?? firstHop(chain).map({ SSHJumpHost(hostName: $0.host, user: $0.user, port: $0.port) }) {
+            // One host's sign-in must not be offered to another.
+            if config.jumpHost != jump.hostName {
+                config.jumpUsername = ""
+                config.jumpPort = nil
+                config.jumpIdentityFile = ""
+            }
+            config.useJumpHost = true
+            config.jumpHost = jump.hostName
+            if let user = jump.user { config.jumpUsername = user }
+            if let port = jump.port { config.jumpPort = port }
+            if let key = jump.identityFile { config.jumpIdentityFile = key }
+            applied.notes.append("jump via \(jump.hostName)")
             // First hop only — libssh does a single jump. Note when a longer
             // chain was truncated rather than silently dropping hops.
-            let hops = jump.split(separator: ",").map(String.init)
-            if let first = hops.first {
-                let (user, hostPart, port) = splitUserHostPort(first)
-                config.useJumpHost = true
-                config.jumpHost = hostPart
-                if let user { config.jumpUsername = user }
-                if let port { config.jumpPort = port }
-                applied.notes.append(hops.count > 1
-                    ? "jump via \(hostPart) (chain of \(hops.count) — only the first hop is used)"
-                    : "jump via \(hostPart)")
-            }
+            let hops = chain.split(separator: ",").count
+            if hops > 1 { applied.limitations.append("chain of \(hops) — only the first hop is used") }
+            applied.limitations += jump.limitations
+            applied.notes += applied.limitations
+        } else if host.connectsDirectly, config.useJumpHost {
+            config.useJumpHost = false
+            applied.notes.append("no jump host")
         }
         // The tunnels defined for this endpoint, discovered automatically:
         if let socks = host.dynamicForwards.first {
@@ -309,7 +380,8 @@ nonisolated enum SSHConfigImport {
         let configKeys = ["host ", "host\t", "hostname", "proxyjump", "identityfile",
                           "localforward", "remoteforward", "dynamicforward", "user ", "port "]
         let lower = text.lowercased()
-        if lower.split(separator: "\n").contains(where: { line in
+        // `isNewline`, not "\n": Swift reads CRLF as one Character that equals neither.
+        if lower.split(whereSeparator: \.isNewline).contains(where: { line in
             let t = line.trimmingCharacters(in: .whitespaces)
             return configKeys.contains { t.hasPrefix($0) }
         }) {

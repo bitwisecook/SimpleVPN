@@ -12,7 +12,7 @@ All keys are optional. An absent key means the user is free.
 
 | Key | Effect when `true` |
 |---|---|
-| `ForceKeepInsideVPN` | "Internet only through the VPN" is forced on and locked; traffic the VPN doesn't carry is blocked, and **no "send outside the VPN" divert rules** are allowed. |
+| `ForceKeepInsideVPN` | "Internet only through the VPN" is forced on and locked; traffic the VPN doesn't carry is blocked, **no "send outside the VPN" divert rules** are allowed, a gateway's own list of destinations to leave out of an OpenConnect tunnel is ignored, and **Pause** is refused, because it lets traffic out. |
 | `DisableDivertRules` | **No divert rules at all** — neither "send outside" nor "route over another VPN". |
 | `LockProxySettings` | Proxy configuration is read-only. |
 | `LockConfiguration` | A connection's configuration and options (the .ovpn, engine overrides, certificates, proxy) can't be edited in the app. Also makes **Settings ▸ Sign-In Sources** read-only. |

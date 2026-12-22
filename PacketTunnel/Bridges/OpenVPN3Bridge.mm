@@ -8,6 +8,7 @@
 
 #import "OpenVPN3Bridge.h"
 #import "VirtualDatagramPort.h"
+#import "SVPTunnelSettings.h"
 #include <fcntl.h>
 #import <os/log.h>
 #include <sys/socket.h>
@@ -61,6 +62,8 @@ static os_log_t gBridgeLog = os_log_create("com.bragi0.SimpleVPN.PacketTunnel", 
 - (void)tunSetProxyPAC:(NSString *)url;
 - (void)tunAddProxyBypass:(NSString *)host;
 - (void)tunSetMTU:(int)mtu;
+- (void)tunSetFamily:(SVPAddressFamilies)family allowed:(BOOL)allowed;
+- (void)tunOfferLocalNetworks;
 - (int)tunEstablish;
 - (void)tunTeardown;
 - (void)emitStatus:(OVPNStatus)status event:(NSString *)name info:(NSString *)info;
@@ -110,6 +113,7 @@ public:
     // allowLocalLanAccess=false profile carves nothing out even with a list here.
     std::vector<std::string> tun_builder_get_local_networks(bool ipv6) override {
         std::vector<std::string> out;
+        [bridge() tunOfferLocalNetworks];
         for (NSString *cidr in [bridge() localNetworks]) {
             if (cidr.length == 0) continue;
             // The engine wants the two families separately; ours are mixed. A colon
@@ -126,6 +130,15 @@ public:
                 [bridge() tunAddDNS:@(addr.address.c_str())];
         for (const auto &d : dns.search_domains)
             [bridge() tunAddSearchDomain:@(d.to_string().c_str())];
+        return true;
+    }
+    // block-ipv4 / block-ipv6, pushed, configured, or implied by
+    // Config::allowUnusedAddrFamilies ("no" sets BOTH, whatever the server assigned).
+    // The base class accepts and ignores this, which leaves the family going around
+    // the VPN.
+    bool tun_builder_set_allow_family(int af, bool allow) override {
+        if (af != AF_INET && af != AF_INET6) return false;
+        [bridge() tunSetFamily:af == AF_INET ? SVPAddressFamilyIPv4 : SVPAddressFamilyIPv6 allowed:allow];
         return true;
     }
     bool tun_builder_set_mtu(int mtu) override { [bridge() tunSetMTU:mtu]; return true; }
@@ -211,6 +224,10 @@ private:
     // (this tunnel is demoted to split — specific subnets only). Guarded by
     // _stateMutex like the rest of the captured tun state. Defaults NO (owner).
     BOOL _suppressDefault;
+    // Families the engine was told to block, and whether it asked for the local
+    // networks ("Allow local network access"). Captured per tun build.
+    SVPAddressFamilies _blockedFamilies;
+    BOOL _localNetworksOffered;
     int _mtu;
 
     // Guards ALL captured tun state below: the openvpn3 event thread rebuilds
@@ -227,6 +244,9 @@ private:
     // Bumped on every establish/teardown; stale pump loops check it and exit
     // instead of re-arming against a new session's fd.
     std::atomic<uint32_t> _pumpGeneration;
+    // Blocked families the tunnel has no address in. The pump discards their packets;
+    // the engine never sees them. Written with the settings that capture them.
+    std::atomic<NSUInteger> _droppedFamilies;
 
     // User divert rules: destinations to exclude from this tunnel (route around
     // the VPN). Set by the provider before connect from providerConfiguration;
@@ -263,7 +283,7 @@ private:
 }
 
 - (BOOL)sendMemberPacket:(NSData *)packet { return [_member sendPacket:packet]; }
-- (NEPacketTunnelNetworkSettings *)memberNetworkSettings { return [self buildTunSettingsIncludingRoutes:YES]; }
+- (NEPacketTunnelNetworkSettings *)memberNetworkSettings { return [self buildTunSettings]; }
 - (void)stopMemberWithCompletion:(void (^)(void))completion {
     [_member close];
     [self disconnect];
@@ -373,15 +393,15 @@ private:
     _client->resume();
 }
 
-- (BOOL)reapplyTunSettingsIncludingRoutes:(BOOL)includeRoutes {
+- (BOOL)reapplyTunSettings {
     // Called from the provider's message queue, never the main thread
     // (applyTunSettings blocks on the settings completion).
-    NSError *err = [self applyTunSettings:[self buildTunSettingsIncludingRoutes:includeRoutes]];
+    NSError *err = [self applyTunSettings:[self buildTunSettings]];
     if (err) {
-        BLOG("reapplyTunSettings(routes=%d) failed: %{public}s", includeRoutes, err.localizedDescription.UTF8String);
+        BLOG("reapplyTunSettings failed: %{public}s", err.localizedDescription.UTF8String);
         return NO;
     }
-    BLOG("reapplyTunSettings: applied (routes=%d)", includeRoutes);
+    BLOG("reapplyTunSettings: applied");
     return YES;
 }
 
@@ -400,7 +420,7 @@ private:
     BLOG("setDefaultRouteOwned: %d (suppressDefault=%d)", owned, !owned);
     // Live: rebuild and re-apply the captured settings with the default route
     // gate flipped. No reconnect — the TLS session and fd pump are untouched.
-    return [self reapplyTunSettingsIncludingRoutes:YES];
+    return [self reapplyTunSettings];
 }
 
 - (void)transportBytesIn:(int64_t *)bytesIn bytesOut:(int64_t *)bytesOut {
@@ -477,6 +497,7 @@ private:
     // NOTE: _dnsOverride is deliberately NOT reset here either, for the same reason —
     // the app-arbitrated DNS decision must survive an engine-driven reconnect.
     _defaultV4 = _defaultV6 = NO; _remote = nil; _mtu = 1500;
+    _blockedFamilies = 0; _localNetworksOffered = NO;
     // NOTE: _suppressDefault is deliberately NOT reset here. A (re)connect rebuilds
     // the captured routes, but the coordinator's chosen gateway ownership must
     // survive an engine-driven reconnect (RECONNECTING rebuilds the tun) — the app
@@ -584,6 +605,11 @@ private:
     std::lock_guard<std::mutex> hold(_stateMutex);
     if (host.length) [_proxyBypass addObject:host];
 }
+- (void)tunSetFamily:(SVPAddressFamilies)family allowed:(BOOL)allowed {
+    std::lock_guard<std::mutex> hold(_stateMutex);
+    if (allowed) _blockedFamilies &= ~(NSUInteger)family; else _blockedFamilies |= family;
+}
+- (void)tunOfferLocalNetworks { std::lock_guard<std::mutex> hold(_stateMutex); _localNetworksOffered = YES; }
 - (void)tunSetMTU:(int)mtu { std::lock_guard<std::mutex> hold(_stateMutex); _mtu = mtu; }
 
 // Proxy mediator P3 applier (Docs/StateMediators.md): store the arbitrated system
@@ -591,7 +617,7 @@ private:
 - (BOOL)applyProxySettings:(NEProxySettings *)proxy {
     { std::lock_guard<std::mutex> hold(_stateMutex); _proxySettings = proxy; }
     BLOG("applyProxySettings: %{public}s", proxy ? "set" : "cleared");
-    return [self reapplyTunSettingsIncludingRoutes:YES];
+    return [self reapplyTunSettings];
 }
 
 // DNS mediator applier (Docs/StateMediators.md): store the arbitrated per-tunnel DNS
@@ -600,52 +626,59 @@ private:
 - (BOOL)applyDNSSettings:(NEDNSSettings *)dns {
     { std::lock_guard<std::mutex> hold(_stateMutex); _dnsOverride = dns; }
     BLOG("applyDNSSettings: %{public}s", dns ? "set" : "cleared");
-    return [self reapplyTunSettingsIncludingRoutes:YES];
+    return [self reapplyTunSettings];
 }
 
-/// Build NEPacketTunnelNetworkSettings from the captured tun state.
-/// includeRoutes=NO keeps only the interface addresses/MTU — no routes, no DNS —
-/// so traffic flows over the physical interface (the "bypass" pause mode).
-- (NEPacketTunnelNetworkSettings *)buildTunSettingsIncludingRoutes:(BOOL)includeRoutes {
+/// Build NEPacketTunnelNetworkSettings from the captured tun state. A paused tunnel
+/// builds the same settings: NetworkSettingsWriter holds the bypass, so nothing
+/// rebuilt here can put routes back early.
+- (NEPacketTunnelNetworkSettings *)buildTunSettings {
     std::lock_guard<std::mutex> hold(_stateMutex);
     NEPacketTunnelNetworkSettings *settings =
         [[NEPacketTunnelNetworkSettings alloc] initWithTunnelRemoteAddress:(_remote ?: @"127.0.0.1")];
 
     if (_v4Addrs.count) {
         NEIPv4Settings *ipv4 = [[NEIPv4Settings alloc] initWithAddresses:_v4Addrs subnetMasks:_v4Masks];
-        if (includeRoutes) {
-            NSMutableArray *inc = [_v4Included mutableCopy];
-            // Gate the pushed default route on ownership: a VPN demoted to split
-            // (_suppressDefault) keeps every specific subnet in _v4Included but
-            // drops 0.0.0.0/0 so it stops owning the gateway.
-            if (_defaultV4 && !_suppressDefault) [inc addObject:[NEIPv4Route defaultRoute]];
-            if (_extraV4Included) [inc addObjectsFromArray:_extraV4Included];
-            ipv4.includedRoutes = inc;
-            ipv4.excludedRoutes = [_v4Excluded arrayByAddingObjectsFromArray:(_extraV4Excluded ?: @[])];
-        } else {
-            ipv4.includedRoutes = @[];
-        }
+        NSMutableArray *inc = [_v4Included mutableCopy];
+        // Gate the pushed default route on ownership: a VPN demoted to split
+        // (_suppressDefault) keeps every specific subnet in _v4Included but
+        // drops 0.0.0.0/0 so it stops owning the gateway.
+        if (_defaultV4 && !_suppressDefault) [inc addObject:[NEIPv4Route defaultRoute]];
+        if (_extraV4Included) [inc addObjectsFromArray:_extraV4Included];
+        ipv4.includedRoutes = inc;
+        ipv4.excludedRoutes = [_v4Excluded arrayByAddingObjectsFromArray:(_extraV4Excluded ?: @[])];
         settings.IPv4Settings = ipv4;
     }
     if (_v6Addrs.count) {
         NEIPv6Settings *ipv6 = [[NEIPv6Settings alloc] initWithAddresses:_v6Addrs networkPrefixLengths:_v6Prefixes];
-        if (includeRoutes) {
-            NSMutableArray *inc = [_v6Included mutableCopy];
-            if (_defaultV6 && !_suppressDefault) [inc addObject:[NEIPv6Route defaultRoute]];
-            if (_extraV6Included) [inc addObjectsFromArray:_extraV6Included];
-            ipv6.includedRoutes = inc;
-            ipv6.excludedRoutes = [_v6Excluded arrayByAddingObjectsFromArray:(_extraV6Excluded ?: @[])];
-        } else {
-            ipv6.includedRoutes = @[];
-        }
+        NSMutableArray *inc = [_v6Included mutableCopy];
+        if (_defaultV6 && !_suppressDefault) [inc addObject:[NEIPv6Route defaultRoute]];
+        if (_extraV6Included) [inc addObjectsFromArray:_extraV6Included];
+        ipv6.includedRoutes = inc;
+        ipv6.excludedRoutes = [_v6Excluded arrayByAddingObjectsFromArray:(_extraV6Excluded ?: @[])];
         settings.IPv6Settings = ipv6;
+    }
+    // Blocked families. The engine skips excluded routes for a family it has no
+    // address in, so the carve-outs for one are collected here: the user's diverts,
+    // and the local networks when the engine asked for them. Both arrive already
+    // emptied under ForceKeepInsideVPN. A shared-interface member has no interface to
+    // close: these settings are evidence for the router, which owns the capture.
+    if (!_member) {
+        NSMutableArray *carveOuts = [NSMutableArray array];
+        if (_extraV4Excluded) [carveOuts addObjectsFromArray:_extraV4Excluded];
+        if (_extraV6Excluded) [carveOuts addObjectsFromArray:_extraV6Excluded];
+        for (NSString *cidr in _localNetworksOffered ? self.localNetworks : @[]) {
+            id route = SVPExcludedRoute(cidr);
+            if (route) [carveOuts addObject:route];
+        }
+        _droppedFamilies.store(SVPApplyFamilyBlocks(settings, _blockedFamilies, self.keepInside, carveOuts));
     }
     // DNS: the app-arbitrated override (DNS mediator applier — Docs/StateMediators.md)
     // is the sole writer when set, winning over the pushed DNS; nil falls back to the
-    // captured push. Only asserted when routes are in play (bypass mode leaves DNS off).
-    if (includeRoutes && _dnsOverride) {
+    // captured push.
+    if (_dnsOverride) {
         settings.DNSSettings = _dnsOverride;
-    } else if (includeRoutes && _dns.count) {
+    } else if (_dns.count) {
         NEDNSSettings *dns = [[NEDNSSettings alloc] initWithServers:_dns];
         if (_searchDomains.count) dns.searchDomains = _searchDomains;
         BOOL ownsDefault = (_defaultV4 || _defaultV6) && !_suppressDefault;
@@ -661,9 +694,8 @@ private:
             settings.DNSSettings = dns;
         }
     }
-    // System proxy: apply the app-arbitrated decision (owner egress only) whenever
-    // routes are in play. In bypass mode (includeRoutes=NO) no proxy is asserted.
-    if (includeRoutes && _proxySettings) settings.proxySettings = _proxySettings;
+    // System proxy: apply the app-arbitrated decision (owner egress only).
+    if (_proxySettings) settings.proxySettings = _proxySettings;
     settings.MTU = @(_mtu);
     return settings;
 }
@@ -686,10 +718,10 @@ private:
     if (_member) return [_member openEngineDescriptor];
     NEPacketTunnelProvider<SVPTunnelSettingsApplying> *provider = _provider;
     if (!provider) { BLOG("tunEstablish: provider gone"); return -1; }
-    BLOG("tunEstablish: remote=%{public}s v4addrs=%lu defaultV4=%d dns=%lu mtu=%d",
-         _remote.UTF8String, (unsigned long)_v4Addrs.count, _defaultV4, (unsigned long)_dns.count, _mtu);
+    BLOG("tunEstablish: remote=%{public}s v4addrs=%lu defaultV4=%d blocked=%lu dns=%lu mtu=%d",
+         _remote.UTF8String, (unsigned long)_v4Addrs.count, _defaultV4, (unsigned long)_blockedFamilies, (unsigned long)_dns.count, _mtu);
 
-    NSError *applyError = [self applyTunSettings:[self buildTunSettingsIncludingRoutes:YES]];
+    NSError *applyError = [self applyTunSettings:[self buildTunSettings]];
     if (applyError) { BLOG("setTunnelNetworkSettings failed: %{public}s", applyError.localizedDescription.UTF8String); [self emitError:applyError.localizedDescription]; return -1; }
     BLOG("tunEstablish: network settings applied");
 
@@ -731,6 +763,21 @@ private:
         __attribute__((objc_precise_lifetime)) NSFileHandle *lease = weakWriter;
         if (!bridge || !flow || !lease || bridge->_pumpGeneration.load() != generation) return;
         int fd = lease.fileDescriptor;
+        // Blocked families stop here, before policy or the engine.
+        const SVPAddressFamilies dropped = bridge->_droppedFamilies.load();
+        if (dropped) {
+            NSIndexSet *kept = [packets indexesOfObjectsPassingTest:^BOOL(NSData *packet, NSUInteger, BOOL *) {
+                return !SVPPacketInFamilies(packet, dropped);
+            }];
+            if (kept.count < packets.count) {
+                packets = [packets objectsAtIndexes:kept];
+                protocols = [protocols objectsAtIndexes:kept];
+            }
+            if (packets.count == 0) {
+                [bridge startReadingPacketsInto:flow writer:lease generation:generation];
+                return;
+            }
+        }
         BOOL inspect = bridge->_packetPolicy.inspectOutbound;
         if (!inspect && ![bridge->_packetPolicy observeOutboundBatch:packets]) return;
         for (NSUInteger i = 0; i < packets.count; i++) {

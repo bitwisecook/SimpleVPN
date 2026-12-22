@@ -304,3 +304,40 @@ struct TrafficHistoryTests {
         #expect(longerOldest == epoch.addingTimeInterval(150_000 - 86_400))
     }
 }
+
+/// What feeds the history: counter differences, and which interfaces count.
+struct InterfaceCounterTests {
+
+    @Test func aRateIsTheDifferenceOverTheInterval() {
+        #expect(TopologyMonitor.byteRate(from: 1_000, to: 3_000, seconds: 2) == 1_000)
+        #expect(TopologyMonitor.byteRate(from: 7, to: 7, seconds: 1) == 0)
+        // Across the 4 GiB line that 32-bit counters wrap at.
+        #expect(TopologyMonitor.byteRate(from: 4_294_967_000, to: 4_294_968_000, seconds: 1) == 1_000)
+    }
+
+    @Test func aCounterThatWentBackwardsIsAResetNotTraffic() {
+        #expect(TopologyMonitor.byteRate(from: 4_294_967_295, to: 12, seconds: 1) == 0)
+        #expect(TopologyMonitor.byteRate(from: 1, to: 0, seconds: 1) == 0)
+        #expect(TopologyMonitor.byteRate(from: 0, to: 10, seconds: 0) == 0)
+    }
+
+    @Test func theKernelAnswersForARealInterface() {
+        #expect(TopologyMonitor.byteCounters(interfaceIndex: if_nametoindex("lo0")) != nil)
+        #expect(TopologyMonitor.byteCounters(interfaceIndex: UInt32(Int32.max)) == nil)
+    }
+
+    @Test func anAddresslessGuestTapIsRecordedAndAnIdleTunnelIsNot() {
+        func interface(_ kind: NetInterface.Kind, up: Bool, ipv4: [String] = []) -> NetInterface {
+            var i = NetInterface(name: "x0", kind: kind, displayName: "x")
+            i.isUp = up
+            i.ipv4 = ipv4
+            return i
+        }
+        let tap = interface(.virtualMachine, up: true)
+        #expect(!tap.inUse, "a tap holds no address, which is why inUse alone dropped it")
+        #expect(tap.recordsTraffic)
+        #expect(!interface(.virtualMachine, up: false).recordsTraffic)
+        #expect(!interface(.tunnel, up: true).recordsTraffic)
+        #expect(interface(.wifi, up: true, ipv4: ["192.0.2.1"]).recordsTraffic)
+    }
+}

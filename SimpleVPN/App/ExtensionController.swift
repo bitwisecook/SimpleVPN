@@ -12,7 +12,8 @@ import Observation
 @MainActor
 @Observable
 final class ExtensionController {
-    private let manager = SystemExtensionManager()
+    private let manager: SystemExtensionManager
+    private let isEligible: () -> Bool
     private(set) var status = "Not activated"
     private(set) var isActivated = false
     private(set) var needsApproval = false
@@ -21,8 +22,14 @@ final class ExtensionController {
 
     var bundledVersion: String { SystemExtensionManager.bundledExtensionVersion }
 
+    init(manager: SystemExtensionManager = SystemExtensionManager(),
+         isEligible: @escaping () -> Bool = { SystemExtensionManager.isEligibleForActivation }) {
+        self.manager = manager
+        self.isEligible = isEligible
+    }
+
     func activate() async {
-        guard SystemExtensionManager.isEligibleForActivation else {
+        guard isEligible() else {
             isActivated = false
             needsApproval = false
             needsApplicationsInstallation = true
@@ -36,13 +43,16 @@ final class ExtensionController {
                 self?.status = "Waiting for approval in System Settings ▸ General ▸ Login Items & Extensions"
             }
         }
-        status = "Activating…"
+        // A repeat request joins the one macOS is still asking about; keep saying so.
+        if !needsApproval { status = "Activating…" }
         do {
             try await manager.activate()
             isActivated = true; needsApproval = false
             status = "Activated · bundled \(bundledVersion)"
         } catch {
             isActivated = false
+            // Nothing is waiting any more, so the next Connect may ask again.
+            needsApproval = false
             status = "Failed: \(error.localizedDescription)"
         }
     }

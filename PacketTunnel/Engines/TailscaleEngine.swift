@@ -205,7 +205,10 @@ final class TailscaleEngine: @unchecked Sendable {
         let current = lock.withLock { stopped ? 0 : handle }
         let reply = patch.jsonString().withCString { TSUpdatePrefsInstance(current, $0) }
         guard let response = Self.takeString(reply) else { return "The engine did not answer." }
-        return Self.engineError(from: response, fallback: "The change could not be applied.")?.localizedDescription
+        if let error = Self.engineError(from: response, fallback: "The change could not be applied.") {
+            return error.localizedDescription
+        }
+        return TailscalePrefsPatch.needsReconnect(engineReply: response) ? TailscalePrefsPatch.reconnectMessage : nil
     }
 
     /// Telemetry sample for the app's 1 Hz poll.

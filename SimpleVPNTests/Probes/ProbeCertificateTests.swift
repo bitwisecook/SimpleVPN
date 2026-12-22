@@ -9,6 +9,7 @@
 //
 
 import Testing
+import AppKit
 import Foundation
 @testable import SimpleVPN
 
@@ -320,5 +321,118 @@ struct ProbeTargetFactsTests {
                                               group: facts.requestedDHGroup)
         #expect(proposal.keyExchangeGroup == .ecp384)
         #expect(!proposal.isAutomatic)
+    }
+}
+
+// MARK: - Badges and key-strength notices
+
+struct ProbeSecurityBadgeTests {
+
+    private func handshake(_ type: String?, rsaBits: Int = 0, kex: String = "curve25519-sha256",
+                           cipher: String = "aes256-gcm@openssh.com") -> SSHProbeSession.Handshake {
+        .init(fingerprint: "SHA256:fixture", keyType: type, rsaBits: rsaBits,
+              methods: ["kex": kex, "cipher": cipher])
+    }
+
+    @Test func sshBadgesReportWhatTheHandshakeAgreed() {
+        let strong = handshake("ecdsa-sha2-nistp384", kex: "mlkem1024nistp384-sha384")
+        #expect(ProbeStageRunner.sshBadges(strong).map(\.title) == ["PQC", "AES-256-GCM", "ECC 384"])
+        #expect(ProbeStageRunner.sshAdvisories(strong, profileID: "p").isEmpty)
+        #expect(ProbeStageRunner.sshBadges(handshake("ssh-rsa", rsaBits: 2048)).map(\.title) == ["AES-256-GCM"])
+    }
+
+    @Test(arguments: [("ssh-rsa", 2048, true), ("ssh-rsa", 4096, false), ("ssh-rsa", 0, false),
+                      ("ssh-ed25519", 0, true), ("ecdsa-sha2-nistp256", 0, true),
+                      ("ecdsa-sha2-nistp521", 0, false), ("sk-ssh-ed25519@openssh.com", 0, false)])
+    func sshAdvisoriesFollowTheKey(type: String, rsaBits: Int, warns: Bool) {
+        let advisories = ProbeStageRunner.sshAdvisories(handshake(type, rsaBits: rsaBits), profileID: "p")
+        #expect(advisories.isEmpty == !warns)
+    }
+
+    @Test func theTLSCheckSpeaksOnlyForItsOwnConnection() throws {
+        var leaf = CertificateFacts()
+        leaf.keyAlgorithm = "RSA"
+        leaf.keyBits = 4096
+        leaf.notBefore = .distantPast
+        leaf.notAfter = .distantFuture
+        let badges = ProbeStageRunner.tlsBadges(cipher: .aes256GCM, leaf: leaf, identityVerified: false)
+        #expect(badges.map(\.title) == ["AES-256-GCM (this check)", "RSA 4096", "Dates valid"])
+        let cipher = try #require(badges.first)
+        #expect(!cipher.checked)
+        #expect(cipher.detail.contains("this check\u{2019}s own connection"))
+        let verified = ProbeStageRunner.tlsBadges(cipher: nil, leaf: leaf, identityVerified: true)
+        #expect(verified.contains(.certificateVerified))
+        #expect(!verified.contains(.datesValid))
+    }
+
+    @Test func aSelectedCipherLooksPreferredNotVerified() throws {
+        let selected = try #require(VPNSecurityBadge.ikeCipher(id: 20, bits: 256)).asPreference
+        #expect(selected.title == "AES-256-GCM preferred")
+        #expect(!selected.checked)
+    }
+
+    @Test func theWireGuardNoteSuggestsOnlyWhatAnAdminCanDo() throws {
+        let note = try #require(VPNKeyStrengthAdvisory.wireGuardPeer(
+            publicKey: "peer", profileID: "p", hasPresharedKey: false))
+        #expect(note.detail.contains("pre-shared key"))
+        #expect(!note.detail.contains("below the recommended"))
+        #expect(VPNKeyStrengthAdvisory.wireGuardPeer(publicKey: "peer", profileID: "p", hasPresharedKey: true) == nil)
+        let other = VPNKeyStrengthAdvisory.wireGuardPeer(publicKey: "other", profileID: "p", hasPresharedKey: false)
+        #expect(note.id != other?.id)
+    }
+
+    // MARK: SSH host key size
+
+    private func blob(_ name: String, exponent: [UInt8] = [1, 0, 1], modulus: [UInt8]) -> Data {
+        [Array(name.utf8), exponent, modulus].reduce(into: Data()) { data, field in
+            withUnsafeBytes(of: UInt32(field.count).bigEndian) { data.append(contentsOf: $0) }
+            data.append(contentsOf: field)
+        }
+    }
+
+    @Test func rsaBitsIgnoreTheSignByteAndCountTheTopByte() {
+        let ff = [UInt8](repeating: 0xff, count: 255)
+        #expect(SSHSession.rsaBits(inKeyBlob: blob("ssh-rsa", modulus: [0, 0x80] + ff)) == 2048)
+        #expect(SSHSession.rsaBits(inKeyBlob: blob("ssh-rsa", modulus: [0x7f] + ff)) == 2047)
+        #expect(SSHSession.rsaBits(inKeyBlob: blob("ssh-rsa", modulus: [0x01] + ff)) == 2041)
+    }
+
+    @Test func rsaBitsAreZeroForOtherKeysAndDamagedOnes() {
+        let good = blob("ssh-rsa", modulus: [0, 0x80] + [UInt8](repeating: 1, count: 255))
+        #expect(SSHSession.rsaBits(inKeyBlob: good.dropLast()) == 0)
+        #expect(SSHSession.rsaBits(inKeyBlob: good.prefix(9)) == 0)
+        #expect(SSHSession.rsaBits(inKeyBlob: Data()) == 0)
+        #expect(SSHSession.rsaBits(inKeyBlob: blob("ssh-rsa", modulus: [0, 0])) == 0)
+        #expect(SSHSession.rsaBits(inKeyBlob: blob("ssh-ed25519", modulus: [0x80, 1])) == 0)
+    }
+}
+
+// MARK: - Symbols
+
+/// A misspelled SF Symbol compiles, logs nothing anyone reads, and draws an empty
+/// space exactly where the failure is being explained.
+@MainActor
+struct FailureSymbolTests {
+
+    private func exists(_ name: String) -> Bool {
+        NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil
+    }
+
+    @Test(arguments: ProbeFailure.allCases)
+    func everyRemedySymbolExists(failure: ProbeFailure) {
+        let symbol = UserFacingError.probeRemedy(failure).symbol
+        #expect(exists(symbol), "\(failure.rawValue): \(symbol)")
+    }
+
+    @Test(arguments: [IncidentCategory.auth, .dns, .network, .timeout, .tlsIdentity, .cipher,
+                      .tunSetup, .conflict, .proxy, .serverHalt, .unknown])
+    func everyIncidentSymbolExists(category: IncidentCategory) {
+        let symbol = ConnectionIncidentCard.presentation(for: category).symbol
+        #expect(exists(symbol), "\(category.rawValue): \(symbol)")
+    }
+
+    @Test func theCheckCanFail() {
+        #expect(!exists("checkmark.seal.trianglebadge.exclamationmark.fill"))
+        #expect(!exists("seal.slash"))
     }
 }

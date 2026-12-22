@@ -379,7 +379,9 @@ nonisolated enum ConfigYAML {
             bodyIndent = nil
         }
 
-        let rawLines = text.components(separatedBy: "\n")
+        // A file saved on Windows ends its lines with CRLF. The writer escapes any CR
+        // that belongs to a value, so a bare one can only be part of a line ending.
+        let rawLines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         for (i, raw) in rawLines.enumerated() {
             let number = i + 1
             let leading = raw.prefix { $0 == " " || $0 == "\t" }

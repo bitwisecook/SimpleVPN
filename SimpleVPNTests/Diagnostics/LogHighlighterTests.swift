@@ -32,6 +32,11 @@ struct LogHighlighterTests {
         #expect(!prefix.contains("system extension activated"))
     }
 
+    @Test func windowsLineEndingsStillMakeLines() {
+        let lines = LogHighlighter.lines("\(activated)\r\n\(failed)")
+        #expect(lines.map(\.severity) == [.plain, .error])
+    }
+
     @Test func defaultLevelFailuresAreRaisedToWarning() {
         // Unified logging has no warning level, and openvpn3/openconnect log most of
         // what goes wrong at default. Without this heuristic those lines are invisible.

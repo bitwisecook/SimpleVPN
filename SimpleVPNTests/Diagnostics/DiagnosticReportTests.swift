@@ -294,9 +294,14 @@ struct DiagnosticReportRenderingTests {
 @MainActor
 struct DiagnosticReportSubmissionTests {
 
-    private var answers: DiagnosticReportAnswers {
-        .init(whatYouWereDoing: "Connecting to my company's FortiGate from a hotel network.",
-              whatWentWrong: "It sat on Connecting for a minute and then said it timed out.")
+    private func shared(_ doing: String, _ wrong: String) -> DiagnosticReportSubmission.SharedAnswers {
+        .init(.init(whatYouWereDoing: doing, whatWentWrong: wrong),
+              scrubber: SecretScrubber(policy: .report, salt: "fixed-test-salt"))
+    }
+
+    private var answers: DiagnosticReportSubmission.SharedAnswers {
+        shared("Connecting to my company's FortiGate from a hotel network.",
+               "It sat on Connecting for a minute and then said it timed out.")
     }
 
     private let request = DiagnosticReportRequest(kind: .fortinet, profileID: "ABC",
@@ -327,7 +332,7 @@ struct DiagnosticReportSubmissionTests {
         let huge = String(repeating: "I pressed Connect and waited. ", count: 400)
         let plan = DiagnosticReportSubmission.prepare(
             request,
-            answers: .init(whatYouWereDoing: huge, whatWentWrong: huge),
+            answers: shared(huge, huge),
             fullReport: "the whole report")
         #expect(plan.url == nil)
         #expect(plan.needsFile)
@@ -340,12 +345,35 @@ struct DiagnosticReportSubmissionTests {
         func planFits(_ characters: Int) -> Bool {
             DiagnosticReportSubmission.prepare(
                 request,
-                answers: .init(whatYouWereDoing: String(repeating: "a", count: characters),
-                               whatWentWrong: ""),
+                // Spaced, so it is prose rather than one long opaque run.
+                answers: shared(String(repeating: "a ", count: characters / 2), ""),
                 fullReport: "x").url != nil
         }
         #expect(planFits(100))
-        #expect(!planFits(DiagnosticReportSubmission.urlBudget + 1))
+        #expect(!planFits(3900))
+    }
+
+    /// A prefilled link is SHARING: the words are GitHub's the moment it opens. So
+    /// they are the scrubbed ones, placeholders and all.
+    @Test func theLinkCarriesTheScrubbedWordsAndNotTheTypedOnes() {
+        let url = DiagnosticReportSubmission.prepare(
+            request,
+            answers: shared("signing in to vpn.corp-fixture.com, password: Fixture-Pw-1",
+                            "key tskey-auth-fixture123-abcdefghijk refused by 198.51.100.7"),
+            fullReport: "x").url
+        let text = url?.absoluteString.removingPercentEncoding ?? ""
+        for secret in ["vpn.corp-fixture.com", "Fixture-Pw-1", "tskey-auth-fixture123", "198.51.100.7"] {
+            #expect(!text.contains(secret), "\(secret) is in the link")
+        }
+        #expect(text.contains("signing in to <host:"))
+    }
+
+    @Test func withNoAnswersToShareTheLinkHasNoDescriptionAndSaysSo() {
+        let plan = DiagnosticReportSubmission.prepare(request, answers: nil, fullReport: "x")
+        #expect(plan.url?.query?.contains("what-happened") == false)
+        #expect(plan.url?.query?.contains("title=") == true)
+        #expect(plan.explanation.contains("left empty"))
+        #expect(!plan.explanation.contains("already filled in"))
     }
 
     @Test func theFileNameNamesTheVPNTypeAndTheDay() {
@@ -497,6 +525,23 @@ struct DiagnosticReportCoordinatorTests {
     }
 }
 
+/// A virtual machine's name can be a client's name, and a label is not scrubbed.
+struct DiagnosticReportGuestNameTests {
+    @Test func virtualMachinesAreNumberedAndNeverNamed() {
+        let fields = DiagnosticReportInventory.virtualizationFields(snapshot: VirtualizationSnapshot(
+            utmGuests: [UTMGuest(name: "client-acme-prod", mode: "Shared", bridgeInterface: nil),
+                        UTMGuest(name: "client-zenith", mode: "Emulated", bridgeInterface: nil)]))
+        let text = DiagnosticReportPayload(
+            request: .init(kind: nil, profileID: nil, reason: .userInitiated),
+            sections: [.init(id: .virtualMachines, fields: fields)],
+            scrubber: SecretScrubber(policy: .report, salt: "s"))
+            .markdown(including: [.virtualMachines])
+        #expect(!text.contains("acme") && !text.contains("zenith"))
+        #expect(text.contains("UTM virtual machine 1:") && text.contains("UTM virtual machine 2:"))
+        #expect(Set(fields.map(\.id)).count == fields.count)
+    }
+}
+
 // MARK: - The dialog's own state machine
 
 /// Edit tracking is subtle enough to be worth pinning: a `TextEditor`'s
@@ -602,6 +647,57 @@ struct DiagnosticReportModelTests {
         let m = model()
         m.previewText = "only this"
         #expect(m.plan.fullReport == "only this")
+    }
+
+    private func link(_ m: DiagnosticReportModel) -> String {
+        m.plan.url?.absoluteString.removingPercentEncoding ?? ""
+    }
+
+    @Test func theLinkSaysWhatThePreviewSays() {
+        let m = model()
+        m.answers.whatYouWereDoing = "Signing in to vpn.corp-fixture.com with password: Fixture-Pw-1"
+        m.answersChanged()
+        m.renderPreview()
+        #expect(!link(m).contains("Fixture-Pw-1") && !link(m).contains("vpn.corp-fixture.com"))
+        // The same placeholder, because it is the same scrubber.
+        let token = m.previewText.firstMatch(of: /<host:[0-9a-f]+>/).map { String($0.output) }
+        #expect(token != nil)
+        #expect(link(m).contains(token ?? "missing"))
+    }
+
+    @Test func leavingYourOwnWordsOutLeavesThemOutOfTheLinkToo() {
+        let m = model()
+        m.answers.whatYouWereDoing = "Fixture sentence"
+        m.answersChanged()
+        m.renderPreview()
+        #expect(link(m).contains("Fixture sentence"))
+        m.setIncluded(false, .whatHappened)
+        #expect(!link(m).contains("Fixture sentence") && !link(m).contains("what-happened"))
+        m.setIncluded(true, .whatHappened)
+        #expect(link(m).contains("Fixture sentence"))
+    }
+
+    @Test func whatYouDeleteFromTheReportDoesNotTravelInTheLink() {
+        let m = model()
+        m.answers.whatWentWrong = "Fixture sentence"
+        m.answersChanged()
+        m.renderPreview()
+        m.previewText = "only this"
+        #expect(!link(m).contains("what-happened"))   // even before onChange has run
+        m.markPreviewEdited()
+        #expect(!link(m).contains("Fixture sentence"))
+        #expect(m.plan.explanation.contains("left empty"))
+    }
+
+    /// The preview follows typing after a short delay. Until it does, the link stays
+    /// with the text on screen rather than running ahead of it.
+    @Test func theLinkNeverRunsAheadOfThePreview() {
+        let m = model()
+        m.answers.whatWentWrong = "Typed a moment ago"
+        m.answersChanged()
+        #expect(!m.previewText.contains("Typed a moment ago"))
+        #expect(!link(m).contains("Typed a moment ago"))
+        m.cancelGathering()
     }
 
     @Test func anAnswerLongerThanTheBoxHoldsIsStoppedVisibly() {

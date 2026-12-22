@@ -56,7 +56,9 @@ nonisolated struct CertificateFacts: Sendable, Equatable {
         if !issuerCommonName.isEmpty { lines.append("Issued by: \(issuerCommonName)") }
         if let notBefore { lines.append("Valid from: \(Self.format(notBefore))") }
         if let notAfter { lines.append("Valid until: \(Self.format(notAfter))") }
-        if let keyAlgorithm, let keyBits { lines.append("Key: \(keyAlgorithm) \(keyBits)-bit") }
+        if let keyAlgorithm {
+            lines.append("Key: " + keyAlgorithm + (keyBits.map { " \($0)-bit" } ?? ""))
+        }
         if !subjectAlternativeNames.isEmpty {
             lines.append("Covers: \(subjectAlternativeNames.prefix(8).joined(separator: ", "))")
         }

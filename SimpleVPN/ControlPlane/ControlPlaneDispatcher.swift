@@ -134,12 +134,13 @@ final class ControlPlaneDispatcher {
     func query(_ q: ControlQuery) -> ControlReply {
         switch q {
         case .profiles:
-            return .profiles(vpn.profiles.map { summary($0) })
+            let owner = vpn.routes.effectiveGatewayOwner
+            return .profiles(vpn.profiles.map { summary($0, gatewayOwner: owner) })
         case .status(let id):
             guard let p = vpn.profiles.first(where: { $0.id == id }) else {
                 return .failed("no such VPN: \(id)")
             }
-            return .status(summary(p))
+            return .status(summary(p, gatewayOwner: vpn.routes.effectiveGatewayOwner))
         case .gateway:
             return .gateway(owner: vpn.routes.effectiveGatewayOwner)
         case .version:
@@ -204,7 +205,7 @@ final class ControlPlaneDispatcher {
         vpn.profiles.first { $0.id == id }?.name ?? id
     }
 
-    private func summary(_ p: VPNController.Profile) -> ControlProfileSummary {
+    private func summary(_ p: VPNController.Profile, gatewayOwner: String?) -> ControlProfileSummary {
         ControlProfileSummary(
             id: p.id,
             name: p.name,
@@ -212,7 +213,7 @@ final class ControlPlaneDispatcher {
             status: VPNController.wireStatus(p.status),
             readiness: Self.wireReadiness(vpn.connectReadiness(for: p.id)),
             server: p.server,
-            gatewayOwner: vpn.routes.effectiveGatewayOwner == p.id)
+            gatewayOwner: gatewayOwner == p.id)
     }
 
     nonisolated static func wireReadiness(_ r: ConnectReadiness) -> String {

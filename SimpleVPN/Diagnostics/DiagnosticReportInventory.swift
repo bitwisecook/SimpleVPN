@@ -404,9 +404,11 @@ nonisolated enum DiagnosticReportInventory {
 
         // UTM's per-VM modes. UTM is the product whose class cannot be read off
         // "installed", so the report says it per machine or it says nothing useful.
-        for guest in snapshot.utmGuests {
+        // NUMBERED, NOT NAMED, for the reason given above — and a label is not
+        // scrubbed, so a name here would go out exactly as typed.
+        for (index, guest) in snapshot.utmGuests.enumerated() {
             out.append(DiagnosticReportField(
-                label: "UTM virtual machine: \(guest.name)",
+                label: "UTM virtual machine \(index + 1)",
                 value: .state(guest.mode),
                 detail: [
                     .state("networking: \(guest.networking.title)"),

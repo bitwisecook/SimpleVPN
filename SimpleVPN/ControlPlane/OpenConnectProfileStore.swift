@@ -80,10 +80,12 @@ enum OpenConnectProfileStore {
         func checkCurrent() throws {
             guard stillCurrent(), !Task.isCancelled, coordinator.connectionReservations.isCurrent(attempt) else { throw CancellationError() }
         }
+        // Every tunnel here runs in the extension, so every start may be the one that
+        // has to ask for approval — an SSL VPN can be the only VPN somebody has.
+        if let ensure = coordinator.ensureExtensionReady, !(await ensure()) {
+            return .refused("Approve SimpleVPN’s network extension in System Settings before connecting this VPN.")
+        }
         if config.routingEventSource != nil || config.kind == .ssh {
-            if let ensure = coordinator.ensureExtensionReady, !(await ensure()) {
-                return .refused("Approve SimpleVPN’s network extension in System Settings before connecting this VPN.")
-            }
             do { try await SystemExtensionManager.requireCurrentProvider() }
             catch { return .refused(error.localizedDescription) }
         }

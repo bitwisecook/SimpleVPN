@@ -413,8 +413,11 @@ actor ProbeStageRunner {
             for key in ["kex", "hostkey", "cipher", "mac", "compression"] {
                 if let value = handshake.methods[key] { evidence.append("\(key): \(value)") }
             }
-            return .ok("This Mac and the server agreed on how to encrypt the connection.",
-                       evidence: evidence)
+            var outcome = ProbeStepOutcome.ok("This Mac and the server agreed on how to encrypt the connection.",
+                                              evidence: evidence)
+            outcome.securityBadges = Self.sshBadges(handshake)
+            outcome.keyStrengthAdvisories = Self.sshAdvisories(handshake, profileID: facts.profileID)
+            return outcome
         case .failure(let error):
             let reason = error.message
             return .failed("The server and this Mac couldn\u{2019}t agree on how to encrypt the connection.",
@@ -646,7 +649,11 @@ actor ProbeStageRunner {
                             + (reply.chosenIntegrity.map { " \u{00B7} " + ProbeIKE.integrityName($0) } ?? "")
                             + (reply.chosenPRF.map { " \u{00B7} PRF " + ProbeIKE.prfName($0) } ?? "")
                             + (reply.chosenGroup.map { " \u{00B7} " + ProbeIKE.groupName($0) } ?? ""))
-            return .ok("The gateway accepted this VPN\u{2019}s encryption settings.", evidence: evidence)
+            var outcome = ProbeStepOutcome.ok("The gateway accepted this VPN\u{2019}s encryption settings.", evidence: evidence)
+            if let badge = VPNSecurityBadge.ikeCipher(id: encryption.id, bits: encryption.keyLengthBits) {
+                outcome.securityBadges = [badge]
+            }
+            return outcome
         }
         if let wanted = reply.requestedGroup {
             evidence.append("The gateway wants \(ProbeIKE.groupName(wanted))")
@@ -755,19 +762,79 @@ actor ProbeStageRunner {
             hostnameMatches: hostnameMatches, expectedHostname: expectedName,
             pinMatches: pinMatches)
 
+        var outcome: ProbeStepOutcome
         switch verdict {
         case .ok(let days):
             let when = days.map { $0 <= 30 ? " Its certificate expires in \($0) day\($0 == 1 ? "" : "s")." : "" } ?? ""
-            return .ok("A secure connection was made and the VPN\u{2019}s certificate checks out." + when,
-                       evidence: evidence)
+            outcome = .ok("A secure connection was made and the VPN\u{2019}s certificate checks out." + when,
+                          evidence: evidence)
         default:
             let failure = verdict.serverFailure ?? .serverCertificateUntrusted
-            return .failed(describe(verdict, name: expectedName),
-                           evidence: evidence,
-                           remedy: .probeRemedy(failure, vpnName: facts.profileName),
-                           securityFinding: failure == .serverCertificatePinMismatch
-                                          || failure == .serverCertificateUntrusted)
+            outcome = .failed(describe(verdict, name: expectedName),
+                              evidence: evidence,
+                              remedy: .probeRemedy(failure, vpnName: facts.profileName),
+                              securityFinding: failure == .serverCertificatePinMismatch
+                                             || failure == .serverCertificateUntrusted)
         }
+        outcome.keyStrengthAdvisories = Self.certificateAdvisories(chain, profileID: facts.profileID)
+        let identityVerified = !verdict.isFailure && (pinMatches == true || chainsToProfileCA == true)
+        outcome.securityBadges = Self.tlsBadges(cipher: result.cipherBadge, leaf: leafFacts, identityVerified: identityVerified)
+        return outcome
+    }
+
+    // MARK: Badges and key-strength notices (pure, so the tests can reach them)
+
+    static func tlsBadges(cipher: VPNSecurityBadge?, leaf: CertificateFacts,
+                          identityVerified: Bool) -> [VPNSecurityBadge] {
+        [
+            cipher?.describingThisCheck,
+            .key(algorithm: leaf.keyAlgorithm, bits: leaf.keyBits),
+            identityVerified ? .certificateVerified : .certificateDates(from: leaf.notBefore, until: leaf.notAfter),
+        ].compactMap { $0 }
+    }
+
+    static func certificateAdvisories(_ chain: [SecCertificate],
+                                      profileID: String) -> [VPNKeyStrengthAdvisory] {
+        var seen: Set<String> = []
+        return chain.enumerated().compactMap { index, certificate in
+            let summary = CertificateSummary(certificate: certificate)
+            guard seen.insert(summary.keyIdentity).inserted else { return nil }
+            return VPNKeyStrengthAdvisory(
+                algorithm: summary.keyAlgorithm, bits: summary.keyBits,
+                subject: index == 0 ? "The server certificate" : "The issuing certificate",
+                profileID: profileID, identity: summary.keyIdentity
+            )
+        }
+    }
+
+    private static func sshKey(_ handshake: SSHProbeSession.Handshake) -> (algorithm: String, bits: Int)? {
+        switch handshake.keyType {
+        case "ssh-rsa": ("RSA", handshake.rsaBits)
+        case "ecdsa-sha2-nistp256": ("ECDSA", 256)
+        case "ecdsa-sha2-nistp384": ("ECDSA", 384)
+        case "ecdsa-sha2-nistp521": ("ECDSA", 521)
+        case "ssh-ed25519": ("Ed25519", 255)
+        default: nil
+        }
+    }
+
+    static func sshBadges(_ handshake: SSHProbeSession.Handshake) -> [VPNSecurityBadge] {
+        let key = sshKey(handshake)
+        let postQuantum = handshake.methods["kex"].map(VPNSecurityBadge.usesPostQuantumSSH) ?? false
+        return [
+            postQuantum ? .pqcNegotiated : nil,
+            handshake.methods["cipher"].flatMap(VPNSecurityBadge.sshCipher),
+            .key(algorithm: key?.algorithm, bits: key?.bits),
+        ].compactMap { $0 }
+    }
+
+    static func sshAdvisories(_ handshake: SSHProbeSession.Handshake,
+                              profileID: String) -> [VPNKeyStrengthAdvisory] {
+        let key = sshKey(handshake)
+        return [VPNKeyStrengthAdvisory(
+            algorithm: key?.algorithm, bits: key?.bits, subject: "The SSH server",
+            profileID: profileID, identity: handshake.fingerprint ?? ""
+        )].compactMap { $0 }
     }
 
     private func describe(_ verdict: CertificateVerdict, name: String) -> String {
@@ -974,13 +1041,20 @@ actor ProbeStageRunner {
         let verdict = CertificateVerdict.classify(notBefore: leafFacts.notBefore,
                                                   notAfter: leafFacts.notAfter,
                                                   hostnameMatches: matches, expectedHostname: host)
+        var outcome: ProbeStepOutcome
         if case .ok = verdict {
-            return .ok("A secure connection was made and the server\u{2019}s certificate checks out.",
-                       evidence: evidence)
+            outcome = .ok("A secure connection was made and the server\u{2019}s certificate checks out.",
+                          evidence: evidence)
+        } else {
+            outcome = .failed(describe(verdict, name: host), evidence: evidence,
+                              remedy: .probeRemedy(verdict.serverFailure ?? .serverCertificateUntrusted,
+                                                   vpnName: facts.profileName))
         }
-        return .failed(describe(verdict, name: host), evidence: evidence,
-                       remedy: .probeRemedy(verdict.serverFailure ?? .serverCertificateUntrusted,
-                                            vpnName: facts.profileName))
+        outcome.keyStrengthAdvisories = Self.certificateAdvisories(
+            result.chainDER.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) },
+            profileID: facts.profileID)
+        outcome.securityBadges = Self.tlsBadges(cipher: result.cipherBadge, leaf: leafFacts, identityVerified: false)
+        return outcome
     }
 
     /// A Tailscale-compatible control server publishes its public keys at
@@ -1016,5 +1090,16 @@ actor ProbeStageRunner {
                            remedy: .probeRemedy(.controlPlaneUnreachable, vpnName: facts.profileName,
                                                 detail: error.localizedDescription))
         }
+    }
+}
+
+nonisolated extension VPNSecurityBadge {
+    /// The TLS check makes its own connection with macOS's TLS, so the cipher it saw
+    /// says nothing about what the VPN engine will agree when it connects. The name
+    /// itself carries that: a tooltip is not where anyone looks for a caveat.
+    var describingThisCheck: Self {
+        Self(title: "\(title) (this check)",
+             detail: "The cipher this check\u{2019}s own connection used. The VPN agrees its own when it connects, and that can differ.",
+             checked: false)
     }
 }

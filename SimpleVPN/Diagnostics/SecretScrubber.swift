@@ -152,6 +152,7 @@ nonisolated struct SecretScrubber: Sendable {
         s = redactLiterals(s)
         s = redactBlocks(s)
         s = redactCredentialedURLs(s)
+        s = redactCookieHeaders(s)
         s = redactAuthorizationSchemes(s)
         s = redactKeychainDumps(s)
         s = redactPropertyListSecrets(s)
@@ -274,11 +275,31 @@ nonisolated struct SecretScrubber: Sendable {
         return out
     }
 
-    /// `scheme://user:password@host`. The userinfo goes; the host survives to be
-    /// dealt with by the hostname pass, so the sentence still says WHERE.
+    /// `scheme://user:password@host` and `scheme://token@host`. The userinfo goes;
+    /// the scheme and the host survive (the host to be dealt with by the hostname
+    /// pass), so the sentence still says WHERE.
+    ///
+    /// The match starts at `://`, not at the scheme, so there is nothing to
+    /// backtrack over on the left. The three shapes, in order:
+    ///  • userinfo with no slash in it, up to the LAST `@` — an unescaped `@` in a
+    ///    password must not leave the password's tail behind;
+    ///  • a bare token with no colon (`https://TOKEN@host`);
+    ///  • a password with a raw `/` in it. Told apart from `host:8443/path@x` by the
+    ///    port: digits straight after the colon and then a `/` are a port, not a
+    ///    password. Bounded, so a long path with no `@` cannot make it quadratic.
     func redactCredentialedURLs(_ s: String) -> String {
-        replace(s, #"\b([a-z][a-z0-9+.\-]*)://([^\s/:@]+):([^\s/@]+)@"#) { _, groups in
-            "\(groups.first.flatMap { $0 } ?? "scheme")://\(self.goneAs("redacted-userinfo"))@"
+        replace(s, #"://(?:[^\s/:@]*:[^\s/]*|[^\s/:@?#\["<>]+|[^\s/:@?#\["<>]*:(?![0-9]{1,5}/)[^\s@"]{1,256})@"#) { _, _ in
+            "://\(self.goneAs("redacted-userinfo"))@"
+        }
+    }
+
+    /// `Cookie:` and `Set-Cookie:` headers. The keyed pass stops at the first
+    /// whitespace, and a session cookie is very often not the first one in the
+    /// header, so the whole line goes — or, for a header quoted as JSON, the whole
+    /// quoted value, which leaves the rest of the object readable.
+    private func redactCookieHeaders(_ s: String) -> String {
+        replace(s, #"\b((?:set-)?cookie2?)\b(?:\\?["']\s*:\s*\#(Self.quotedValue)|\\?["']?\s*:\s*[^\r\n]+)"#) { _, groups in
+            "\(groups.first.flatMap { $0 } ?? "Cookie"): \(self.gone)"
         }
     }
 
@@ -303,7 +324,7 @@ nonisolated struct SecretScrubber: Sendable {
                 return "\"\(key)\"<\(type)>=\(self.gone)"
             }
         // `password: "hunter2"` as printed by `security find-generic-password -w`.
-        out = replace(out, #"\bpassword:\s*("[^"]*"|\S+)"#) { _, _ in "password: " + self.gone }
+        out = replace(out, #"\bpassword:\s*(?:\#(Self.quotedValue)|\S+)"#) { _, _ in "password: " + self.gone }
         return out
     }
 
@@ -344,20 +365,49 @@ nonisolated struct SecretScrubber: Sendable {
         "KEEPER_PASSWORD", "TS_AUTHKEY",
     ].joined(separator: "|")
 
+    /// The secret words that may have anything at all in front of them:
+    /// `proxyPassword`, `BRIDGE_PSK`, `userpassword`, `SVPNCOOKIE`. Long or odd
+    /// enough that no innocent word ends in one.
+    private static let secretKeySuffixes = [
+        "pass(?:word|wd|phrase)", "passcode", "secret", "token", "cookie",
+        "api[-_]?key", "private[-_]?key", "auth[-_]?key", "shared[-_]?key", "psk",
+    ].joined(separator: "|")
+
+    /// The short ones, which need a visible word boundary in front — an underscore
+    /// or a camel-case hump — because `bypass`, `compass` and `spin` are not secrets.
+    private static let shortSecretKeySuffixes = "pass|pin|t?otp"
+
+    /// A quoted value, honouring backslash escapes: `"a\"b"` is ONE value, and
+    /// stopping at the escaped quote would leave its tail in the text. The first
+    /// alternative is a value inside JSON that has itself been escaped into a string
+    /// (`\"password\":\"…\"`), and the last is a value whose closing quote was cut
+    /// off, which goes to the end of its line. Possessive, so it cannot backtrack.
+    private static let quotedValue =
+        #"(?:\\"[^"]*+"|"[^"\\]*+(?:\\[\s\S][^"\\]*+)*+"|'[^'\\]*+(?:\\[\s\S][^'\\]*+)*+'|"[^\r\n]*+)"#
+
     private func redactKeyedValues(_ s: String) -> String {
         // `"key": "value"` (JSON) and `key=value` / `key: value` in one pattern:
         // an optional quote around the key, then the separator, then a quoted or
         // bare value.
-        replace(s, #"\"?\b(\#(Self.secretKeys))\b\"?\s*[:=]\s*("[^"]*"|'[^']*'|\S+)"#) { _, groups in
+        //
+        // A prefixed key is matched from the secret WORD onwards and its prefix is
+        // left alone outside the match: matching the prefix too would mean a
+        // variable-length run in front of an alternation, which is how a pattern
+        // like this becomes quadratic.
+        let key = #"\b(?:\#(Self.secretKeys))"#
+            + #"|(?:\#(Self.secretKeySuffixes))(?:[-_]?[0-9]{1,3})?"#
+            + #"|(?:(?<=_)|(?-i:(?<=[a-z0-9])(?=[A-Z])))(?:\#(Self.shortSecretKeySuffixes))(?:_?[0-9]{1,3})?"#
+        return replace(s, #""?(\#(key))\b\\?["']?\s*[:=]\s*(?:\#(Self.quotedValue)|\S+)"#) { _, groups in
             "\(groups.first.flatMap { $0 } ?? "secret")=\(self.gone)"
         }
     }
 
-    /// `--password hunter2`, `--pin 123456`. Space-separated, so the keyed pass
-    /// above cannot see it. The value floor of four characters keeps this from
-    /// eating the next English word in "pass --password to the tool".
+    /// `--password hunter2`, `--proxy-password hunter2`, `--pin 123456`.
+    /// Space-separated, so the keyed pass above cannot see it. The value floor of
+    /// four characters keeps this from eating the next English word in "pass
+    /// --password to the tool".
     private func redactArgumentValues(_ s: String) -> String {
-        replace(s, #"(--(?:\#(Self.secretKeys)))[= ]+((?!-)\S{4,})"#) { _, groups in
+        replace(s, #"(--(?:[a-z0-9]{1,30}-){0,4}(?:\#(Self.secretKeys)))[= ]+(?:\#(Self.quotedValue)|(?!-)\S{4,})"#) { _, groups in
             "\(groups.first.flatMap { $0 } ?? "--secret")=\(self.gone)"
         }
     }
@@ -482,18 +532,83 @@ nonisolated struct SecretScrubber: Sendable {
         return "ip4-public"
     }
 
+    /// IPv6, in every spelling a routing table or a log uses: a prefix
+    /// (`2001:db8::/64`), a leading or trailing `::`, a scope (`%en0`), an embedded
+    /// IPv4 tail, a `key:` glued to the front, a `:` of punctuation at the end.
+    ///
+    /// The pattern only finds colon-joined runs; `inet_pton` decides. A regex cannot
+    /// use `\b` for this — there is no word boundary between `::` and `/64`, which is
+    /// how every prefix in the routing table used to survive.
     private func redactIPv6(_ s: String) -> String {
-        // Conservative: at least three groups and a colon-pair, so clock times
-        // (12:34:56) and MAC addresses survive to their own passes.
-        replace(s, #"\b(?=[0-9a-f]*:)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[0-9a-z]+)?\b"#) { match, _ in
-            let keep: Set<String> = ["::", "::1"]
-            if keep.contains(match.lowercased()) { return match }
-            guard match.contains("::") || match.filter({ $0 == ":" }).count >= 4 else { return match }
-            let lower = match.lowercased()
+        replace(s, #"(?<![0-9a-z_:])([0-9a-z_]*+:[0-9a-z_:]*+)((?:\.[0-9]{1,3}){3}(?![0-9]))?(%[0-9a-z]+)?"#) { match, groups in
+            let run = groups.first.flatMap { $0 } ?? match
+            let dotted = groups.count > 1 ? groups[1] ?? "" : ""
+            let zone = groups.count > 2 ? groups[2] ?? "" : ""
+            // Clock times and `key: value` never reach the parser.
+            guard run.contains("::") || run.filter({ $0 == ":" }).count >= 4 else { return match }
+
+            // Anything that cannot be a group (`std`, `addr`, `vector`) splits the
+            // run, so what is left between them is either an address or it is not.
+            var out: [String] = []
+            var segment: [Substring] = []
+            func flush(tail: String) {
+                guard !segment.isEmpty else { return }
+                out.append(self.ipv6Replacement(segment.joined(separator: ":"), tail: tail))
+                segment = []
+            }
+            let parts = run.split(separator: ":", omittingEmptySubsequences: false)
+            for part in parts {
+                if part.count <= 4, part.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+                    segment.append(part)
+                } else {
+                    flush(tail: "")
+                    out.append(String(part))
+                }
+            }
+            if segment.isEmpty { return out.joined(separator: ":") + dotted + zone }
+            flush(tail: dotted + zone)
+            return out.joined(separator: ":")
+        }
+    }
+
+    /// One candidate, with whatever followed it (an IPv4 tail, a scope). Returns the
+    /// token, or the text exactly as it was when it is not an address.
+    private func ipv6Replacement(_ text: String, tail: String) -> String {
+        func isAddress(_ candidate: String) -> Bool {
+            var address = in6_addr()
+            return inet_pton(AF_INET6, candidate, &address) == 1
+        }
+        func token(for address: String) -> String {
+            let lower = address.lowercased()
             let kind = lower.hasPrefix("fe80") ? "ip6-linklocal"
                 : (lower.hasPrefix("fd") || lower.hasPrefix("fc")) ? "ip6-private" : "ip6"
             return self.token(kind, lower)
         }
+        let dotted = String(tail.prefix { $0 != "%" })
+        // A `:` that is punctuation: `peer fe80::1: timed out`.
+        let punctuated = text.hasSuffix(":") && tail.isEmpty ? String(text.dropLast()) : nil
+
+        for (candidate, rest) in [(text, "")] + (punctuated.map { [($0, ":")] } ?? [])
+        where isAddress(candidate + dotted) {
+            // Well-known addresses carry meaning, not identity.
+            if tail.isEmpty, ["::", "::1"].contains(candidate) { return text }
+            // No digit anywhere: a C++ name (`Face::add`) unless it starts the way a
+            // real address without one would.
+            guard (candidate + dotted).contains(where: \.isNumber)
+                    || candidate.range(of: #"^f[cdef][0-9a-f]{2}:"#,
+                                       options: [.regularExpression, .caseInsensitive]) != nil
+            else { return text + tail }
+            return token(for: candidate + tail) + rest
+        }
+
+        // Not a whole address, but too many colons to be anything else we want to
+        // keep: one cut short by a column width, or with a port glued on. Hardware
+        // addresses and fingerprints (pairs of digits, perhaps with a label that
+        // happens to be hex in front) are left to their own pass.
+        let groups = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard groups.count >= 5, text.components(separatedBy: "::").count <= 2,
+              !groups.dropFirst(groups.count == 7 ? 1 : 0).allSatisfy({ $0.count <= 2 }) else { return text + tail }
+        return token(for: text + tail)
     }
 
     private func redactMACs(_ s: String) -> String {
@@ -513,7 +628,13 @@ nonisolated struct SecretScrubber: Sendable {
             "systemextension", "appex", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
         ]
         let keepPrefixes = ["com.bragi0.", "com.apple."]
-        return replace(s, #"\b([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\b"#) { match, _ in
+        // `ControlServer.start(dispatcher:path:) + 84` in a crash is a Swift symbol, and
+        // the most useful word in the frame. Kept only with ALL of its marks: a type's
+        // capital letter, an argument-label list straight after it, and the frame's
+        // `+ offset`. A host in a frame (`vpn.example.com(…)`) has none or some of them.
+        let symbol = #"(?-i:[A-Z])[a-z0-9_]*+(?:\.[a-z_][a-z0-9_]*+)++(?=\((?:[a-z_][a-z0-9_]*+:)*+\)[^\r\n]{0,300}? \+ [0-9]+(?:\s|$))"#
+        return replace(s, #"\b(?:(\#(symbol))|([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\b)"#) { match, groups in
+            if groups.first.flatMap({ $0 }) != nil { return match }
             let lower = match.lowercased()
             if keepPrefixes.contains(where: { lower.hasPrefix($0) }) { return match }
             guard let last = lower.split(separator: ".").last,

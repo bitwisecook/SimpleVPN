@@ -202,6 +202,9 @@ extension VPNController {
             throw error
         }
         await loadAll()
+        // Its divert rules went with it; the VPNs they pointed at must stop
+        // claiming those destinations.
+        await syncIncludes()
     }
 
     private func removeProfile(id: String, manager mgr: NETunnelProviderManager) async throws {

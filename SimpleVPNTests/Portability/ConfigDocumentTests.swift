@@ -123,6 +123,31 @@ struct ConfigCodingTests {
         }
     }
 
+    /// A file edited on Windows comes back with CRLF line endings.
+    @Test func windowsLineEndingsReadTheSame() throws {
+        var m = ConfigMap()
+        m.put("name", .string("Lab"))
+        m.put("openvpn-configuration", .document("client\n# GR Lab\n\nverb 3"))
+        m.put("exact", .document("client\r\nverb 3"))
+        let yaml = ConfigYAML.encode(m, leadingComments: ["a header"])
+        #expect(try ConfigYAML.decode(yaml.replacingOccurrences(of: "\n", with: "\r\n")) == m)
+    }
+
+    /// Two password apps have "password" in their setting id. Their switches are
+    /// ordinary choices; everything else that says "password" is still withheld.
+    @Test func passwordAppSwitchesAreExportedAndSecretsAreNot() throws {
+        var snapshot = ConfigSnapshot()
+        let switches = LocalVaultVendor.allCases.map(SignInSourceSettings.enabledSettingID)
+        #expect(switches.contains("creds.onepassword.enabled") && switches.contains("creds.passwordstore.enabled"))
+        let secret = ["creds.keepassfile.database-password", "creds.passbolt.passphrase", "creds.onepassword.enabled.token"]
+        snapshot.appSettings = switches.map { .init(id: $0, value: .bool(false)) }
+            + secret.map { .init(id: $0, value: .string("SENTINEL")) }
+        let (root, _) = ConfigDocument.build(from: snapshot)
+        guard case .map(let settings)? = root[ConfigDocumentKeys.appSettings] else { Issue.record("no settings"); return }
+        #expect(Set(settings.keys) == Set(switches))
+        #expect(!ConfigDocument.text(from: snapshot, format: .yaml).contains("SENTINEL"))
+    }
+
     /// A Mac with nothing configured still produces a valid, readable file that
     /// imports as "this would change nothing" rather than as an error.
     @Test func anEmptyConfigurationStillProducesAValidFile() {

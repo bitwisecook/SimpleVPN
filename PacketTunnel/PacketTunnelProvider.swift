@@ -31,6 +31,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, SVPTunnelSettingsApply
     nonisolated(unsafe) private var wgEngine: WireGuardEngine?        // plain-WireGuard engine
     nonisolated(unsafe) private var virtualEngine: VirtualRoutingEngine?
     nonisolated(unsafe) private var packetPolicy: SVPPacketPolicy?
+    nonisolated(unsafe) private var keepInside = false                // ForceKeepInsideVPN for this session: no bypass pause
     nonisolated(unsafe) private var lifecycleStopped = false
     nonisolated(unsafe) private var lifecycleStarted = false
     nonisolated(unsafe) private var wgConfig: WireGuardConfig?        // kept (redacted) for live settings re-apply
@@ -257,7 +258,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, SVPTunnelSettingsApply
         // single source of truth for the protocol token.
         if let ocProto = kind.openconnectProtocol {
             startOpenConnect(conf: conf, options: options, profile: profile, mediator: mediator,
-                             protocol: ocProto, divert: divert,
+                             protocol: ocProto, divert: divert, keepInside: policyKeepInside,
                              localNetworks: localNetworks,
                              completionHandler: completionHandler)
             return
@@ -364,7 +365,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, SVPTunnelSettingsApply
         }
 
         let b = OpenVPN3Bridge(provider: self, delegate: self, packetPolicy: mediator)
-        lock.lock(); bridge = b; startCompletion = completionHandler; lock.unlock()
+        lock.lock(); bridge = b; keepInside = policyKeepInside; startCompletion = completionHandler; lock.unlock()
 
         // "Allow local network access" for this kind is the ENGINE's own feature:
         // openvpn3 asks the tun builder for the local networks and turns them into
@@ -374,6 +375,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, SVPTunnelSettingsApply
         // nothing at all. Seeded BEFORE connect, because the engine asks during the
         // very first tun build.
         b.localNetworks = localNetworks
+        b.keepInside = policyKeepInside
         if !localNetworks.isEmpty {
             Self.log.log("local network access: \(localNetworks.joined(separator: ","), privacy: .public) offered to the engine")
         }
@@ -414,10 +416,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, SVPTunnelSettingsApply
     /// options (root can't read the keychain), same as OpenVPN.
     private func startOpenConnect(conf: [String: Any]?, options: [String: NSObject]?,
                                   profile: String, mediator: SVPPacketPolicy, protocol ocProto: String,
-                                  divert: DivertPlan, localNetworks: [String],
+                                  divert: DivertPlan, keepInside: Bool, localNetworks: [String],
                                   completionHandler: @escaping (Error?) -> Void) {
         let s = OCClientSettings.make(configuration: conf, options: options, fallbackServer: protocolConfiguration.serverAddress ?? "", protocol: ocProto)
         let b = OpenConnectBridge(provider: self, delegate: self, packetPolicy: mediator)
+        b.keepInside = keepInside
         lock.lock(); ocBridge = b; startCompletion = completionHandler; lock.unlock()
 
         // Default-gateway ownership travels with the session so the ≤1-owner
@@ -1301,23 +1304,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, SVPTunnelSettingsApply
                 reply(policy?.trafficLogSnapshot() ?? virtual?.trafficLogSnapshot())
             }
 
-        case "pause:hold", "pause:bypass":
+        case "pause:hold":
             // Engine pauses (transport closed, TLS session kept — resume needs no
-            // re-auth). Hold keeps routes so traffic blackholes (safe default);
-            // bypass strips routes/DNS so traffic uses the physical interface.
+            // re-auth). Hold keeps routes, so traffic goes nowhere.
             withBridge(reply: reply) { b in
                 b.pause(withReason: "user-pause")
-                let ok = message == "pause:hold" ? true : b.reapplyTunSettings(includingRoutes: false)
-                Self.log.log("paused (\(message, privacy: .public)) ok=\(ok)")
-                return ok
+                Self.log.log("paused (hold)")
+                return true
+            }
+
+        case "pause:bypass":
+            // Bypass takes routes/DNS out so traffic uses the physical interface.
+            // Settings FIRST: when they are refused the engine was never paused, and
+            // the VPN goes on carrying its traffic.
+            let (b, refused) = lock.withLock { (bridge, keepInside) }
+            guard let b else { reply("error: not connected"); return }
+            guard !refused else {
+                Self.log.log("pause: refused by policy (ForceKeepInsideVPN)")
+                reply("error: your organization keeps traffic inside the VPN"); return
+            }
+            settingsWriter.setBypass(true) { [statsQueue] error in
+                guard error == nil else {
+                    Self.log.error("pause: settings refused, still connected")
+                    reply("error: settings apply failed"); return
+                }
+                statsQueue.async {
+                    b.pause(withReason: "user-pause")
+                    Self.log.log("paused (bypass)")
+                    reply("ok")
+                }
             }
 
         case "resume":
-            withBridge(reply: reply) { b in
-                let ok = b.reapplyTunSettings(includingRoutes: true)
-                b.resume()
-                Self.log.log("resumed ok=\(ok)")
-                return ok
+            // The engine resumes even if this apply fails. Its new tun build applies
+            // the full settings again, and ends the tunnel if they are refused.
+            guard let b = lock.withLock({ bridge }) else { reply("error: not connected"); return }
+            settingsWriter.setBypass(false) { [statsQueue] error in
+                let ok = error == nil
+                statsQueue.async {
+                    b.resume()
+                    Self.log.log("resumed ok=\(ok)")
+                    reply(ok ? "ok" : "error: settings apply failed")
+                }
             }
 
         case let command where command.hasPrefix("routes:apply:"):

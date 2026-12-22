@@ -26,16 +26,41 @@ import os
 // MARK: - Socket
 
 /// A blocking unix-domain stream socket with per-call receive deadlines.
-/// Confined to KeePassXCProvider's serial queue; only `shutdown()` may be
-/// called from elsewhere (cancellation), which is why the fd sits in a lock.
+/// Confined to KeePassXCProvider's serial queue; only `cancel()` may be
+/// called from elsewhere, which is why the state sits in a lock.
 nonisolated final class KeePassXCSocket: @unchecked Sendable {
-    private let fd = OSAllocatedUnfairLock<Int32>(initialState: -1)
+    private struct State {
+        var fd: Int32 = -1
+        var cancelled = false
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    /// The descriptor to use, or the reason there isn't one. A cancelled
+    /// conversation says so, rather than reporting the closed socket it caused.
+    private func descriptor() throws -> Int32 {
+        let now = state.withLock { $0 }
+        if now.cancelled { throw CancellationError() }
+        guard now.fd >= 0 else { throw KeePassXCError.protocolError("socket closed") }
+        return now.fd
+    }
+
+    private func failure(_ otherwise: KeePassXCError) -> any Error {
+        state.withLock { $0.cancelled } ? CancellationError() : otherwise
+    }
 
     /// Connect or throw .notRunning — a missing/refusing socket means
     /// KeePassXC isn't there to ask, whatever the errno flavor.
     func connect(path: String) throws {
         let sock = socket(AF_UNIX, SOCK_STREAM, 0)
         guard sock >= 0 else { throw KeePassXCError.notRunning }
+        // KeePassXC quitting mid-conversation must be an error from `send`, not a
+        // SIGPIPE — whose default action is to end this app.
+        var on: Int32 = 1
+        guard setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &on,
+                         socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            Darwin.close(sock)
+            throw KeePassXCError.notRunning
+        }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let ok = withUnsafeMutableBytes(of: &addr.sun_path) { raw -> Bool in
@@ -44,23 +69,27 @@ nonisolated final class KeePassXCSocket: @unchecked Sendable {
             raw.copyBytes(from: bytes)
             return true
         }
-        guard ok else { close(sock); throw KeePassXCError.notRunning }
+        guard ok else { Darwin.close(sock); throw KeePassXCError.notRunning }
         let result = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard result == 0 else { close(sock); throw KeePassXCError.notRunning }
-        fd.withLock { $0 = sock }
+        guard result == 0 else { Darwin.close(sock); throw KeePassXCError.notRunning }
+        let kept = state.withLock { state -> Bool in
+            guard !state.cancelled else { return false }
+            state.fd = sock
+            return true
+        }
+        guard kept else { Darwin.close(sock); throw CancellationError() }
     }
 
     func send(_ data: Data) throws {
-        let sock = fd.withLock { $0 }
-        guard sock >= 0 else { throw KeePassXCError.protocolError("socket closed") }
+        let sock = try descriptor()
         var remaining = [UInt8](data)
         while !remaining.isEmpty {
             let n = remaining.withUnsafeBytes { Darwin.send(sock, $0.baseAddress, $0.count, 0) }
-            guard n > 0 else { throw KeePassXCError.protocolError("socket write failed") }
+            guard n > 0 else { throw failure(.protocolError("socket write failed")) }
             remaining.removeFirst(n)
         }
     }
@@ -68,26 +97,45 @@ nonisolated final class KeePassXCSocket: @unchecked Sendable {
     /// One read, waiting up to `timeout` for anything to arrive. Empty data =
     /// peer closed; a timeout throws .timedOut.
     func receive(timeout: TimeInterval) throws -> Data {
-        let sock = fd.withLock { $0 }
-        guard sock >= 0 else { throw KeePassXCError.protocolError("socket closed") }
+        let sock = try descriptor()
+        // A zero timeval means "wait for ever", so the last sliver of a deadline is
+        // rounded up to something that still ends.
+        let timeout = max(timeout, 0.001)
         var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - timeout.rounded(.down)) * 1_000_000))
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         let n = recv(sock, &buffer, buffer.count, 0)
         if n > 0 { return Data(buffer[0..<n]) }
-        if n == 0 { return Data() }
-        if errno == EAGAIN || errno == EWOULDBLOCK { throw KeePassXCError.timedOut }
-        throw KeePassXCError.protocolError("socket read failed (errno \(errno))")
+        let code = errno
+        if n == 0 {
+            if state.withLock({ $0.cancelled }) { throw CancellationError() }
+            return Data()
+        }
+        if code == EAGAIN || code == EWOULDBLOCK { throw failure(.timedOut) }
+        throw failure(.protocolError("socket read failed (errno \(code))"))
     }
 
-    /// Safe from any thread — how task cancellation unsticks a blocked recv.
-    func shutdown() {
-        fd.withLock { sock in
-            if sock >= 0 { close(sock); sock = -1 }
+    /// Safe from any thread — how task cancellation unsticks a blocked recv, and
+    /// how it stops a conversation that is still waiting its turn.
+    ///
+    /// Shuts the connection down but does NOT close the descriptor: the queue may be
+    /// inside `recv` on it, and a closed number can be handed to somebody else's
+    /// file before that call returns. The owner closes it.
+    func cancel() {
+        state.withLock { state in
+            state.cancelled = true
+            if state.fd >= 0 { _ = Darwin.shutdown(state.fd, SHUT_RDWR) }
         }
     }
 
-    deinit { shutdown() }
+    /// Close it. The owning queue's call, once the conversation is over.
+    func close() {
+        state.withLock { state in
+            if state.fd >= 0 { _ = Darwin.close(state.fd); state.fd = -1 }
+        }
+    }
+
+    deinit { close() }
 }
 
 // MARK: - Session
@@ -95,7 +143,11 @@ nonisolated final class KeePassXCSocket: @unchecked Sendable {
 /// One protocol conversation: handshake once, then sealed request/reply
 /// exchanges. Blocking throughout — construct and use on the provider queue.
 nonisolated final class KeePassXCSession {
-    let socket = KeePassXCSocket()
+    let socket: KeePassXCSocket
+
+    /// The socket is passed in when somebody else needs to be able to cancel it.
+    init(socket: KeePassXCSocket = KeePassXCSocket()) { self.socket = socket }
+
     private var keys = KeePassXCProtocol.SessionKeys()
     private var buffer = Data()
 
@@ -140,13 +192,21 @@ nonisolated final class KeePassXCSession {
 
     /// Wait (bounded) for KeePassXC's database-unlocked broadcast — what turns
     /// "database locked" + triggerUnlock into a quiet success once the user
-    /// gives KeePassXC the fingerprint.
-    func waitForUnlock(timeout: TimeInterval) -> Bool {
+    /// gives KeePassXC the fingerprint. False means nobody unlocked it in time.
+    ///
+    /// Only a quiet socket is worth waiting on again. A dead one answers instantly
+    /// for ever, so retrying it would spin a core until the deadline — and then say
+    /// "locked" about a KeePassXC that has quit.
+    func waitForUnlock(timeout: TimeInterval) throws -> Bool {
         let deadline = Date(timeIntervalSinceNow: timeout)
         while deadline.timeIntervalSinceNow > 0 {
-            guard let envelope = try? nextEnvelope(timeout: min(2, deadline.timeIntervalSinceNow),
-                                                   skippingSignals: false) else { continue }
-            if envelope.action == "database-unlocked" { return true }
+            do {
+                let envelope = try nextEnvelope(timeout: min(2, deadline.timeIntervalSinceNow),
+                                                skippingSignals: false)
+                if envelope.action == "database-unlocked" { return true }
+            } catch KeePassXCError.timedOut {
+                continue
+            }
         }
         return false
     }
@@ -292,23 +352,16 @@ struct KeePassXCProvider: CredentialProvider {
         let accountFilter = account.trimmingCharacters(in: .whitespaces)
 
         // Blocking conversation on the dedicated queue; cancellation (the user
-        // giving up on a dialog) closes the socket, which unblocks the recv.
+        // giving up on a dialog) shuts the socket down, which unblocks the recv.
         // Only the SOCKET crosses into the cancellation handler — the session's
-        // other state never leaves the queue.
-        let socketBox = OSAllocatedUnfairLock<KeePassXCSocket?>(initialState: nil)
+        // other state never leaves the queue. Made out here so that giving up while
+        // another conversation has the queue still counts.
+        let socket = KeePassXCSocket()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 Self.queue.async {
-                    let session = KeePassXCSession()
-                    // Bound out first: the socket alone is Sendable, and
-                    // reaching through `session` inside the lock's closure
-                    // would capture the (deliberately non-Sendable) session.
-                    let socket = session.socket
-                    socketBox.withLock { $0 = socket }
-                    defer {
-                        socketBox.withLock { $0 = nil }
-                        socket.shutdown()
-                    }
+                    let session = KeePassXCSession(socket: socket)
+                    defer { socket.close() }
                     do {
                         cont.resume(returning: try Self.resolveBlocking(
                             session: session, reference: ref,
@@ -319,7 +372,7 @@ struct KeePassXCProvider: CredentialProvider {
                 }
             }
         } onCancel: {
-            socketBox.withLock { $0?.shutdown() }
+            socket.cancel()
         }
     }
 
@@ -339,7 +392,7 @@ struct KeePassXCProvider: CredentialProvider {
         do {
             hash = try databaseHash(session: session, triggerUnlock: true)
         } catch KeePassXCError.databaseLocked {
-            guard session.waitForUnlock(timeout: 60) else { throw KeePassXCError.databaseLocked }
+            guard try session.waitForUnlock(timeout: 60) else { throw KeePassXCError.databaseLocked }
             hash = try databaseHash(session: session, triggerUnlock: false)
         }
 

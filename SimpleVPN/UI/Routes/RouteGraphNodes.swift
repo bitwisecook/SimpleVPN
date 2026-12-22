@@ -300,6 +300,13 @@ extension RouteGraphView {
         let selected = inspecting == internetNodeID
         let ink: Color = owner == nil ? .secondary : .blue
         let via = owner.map { label(for: $0) }
+        // Worked out here, typed, because Xcode 27.3 gives up type-checking the whole
+        // card as one expression with these inline.
+        let border: Color = lit ? .accentColor : (selected ? ink : ink.opacity(0.55))
+        let borderWidth: CGFloat = lit ? (selected ? 3 : 2.5) : (selected ? 2 : 1)
+        let egress: String = via.map { "egress via \($0)" } ?? "nothing is carrying the default route"
+        let standby: String = standbys.isEmpty ? ""
+            : ", standby " + standbys.map { label(for: $0) }.formatted(.list(type: .and))
         return Button {
             select(internetNodeID)
         } label: {
@@ -315,8 +322,7 @@ extension RouteGraphView {
             // Same three-way border language as every other card: search accent beats
             // click selection, click selection beats resting.
             .overlay(RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(lit ? Color.accentColor : (selected ? ink : ink.opacity(0.55)),
-                              lineWidth: lit ? (selected ? 3 : 2.5) : (selected ? 2 : 1)))
+                .strokeBorder(border, lineWidth: borderWidth))
             .opacity(owner == nil ? 0.5 : 1)
         }
         .buttonStyle(.plain)
@@ -327,10 +333,7 @@ extension RouteGraphView {
         // to VoiceOver — so it's said here: label = what it is, value = who
         // carries it now and who is waiting to.
         .accessibilityLabel("Internet")
-        .accessibilityValue((via.map { "egress via \($0)" }
-            ?? "nothing is carrying the default route")
-            + (standbys.isEmpty ? ""
-               : ", standby \(standbys.map { label(for: $0) }.formatted(.list(type: .and)))"))
+        .accessibilityValue(egress + standby)
         .popover(isPresented: Binding(
             get: { inspecting == internetNodeID },
             set: { if !$0, inspecting == internetNodeID { inspecting = nil } }

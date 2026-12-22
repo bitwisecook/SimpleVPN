@@ -33,6 +33,9 @@ extern int libsshx_channel_open_tun(ssh_channel channel,
 extern int libsshx_channel_write_tun(ssh_channel channel, const void *data, uint32_t len);
 extern int libsshx_send_keepalive(ssh_session session);
 
+/// Intervals of total silence before a server is dead: OpenSSH's ServerAliveCountMax.
+static const int kUnansweredKeepaliveLimit = 3;
+
 static NSErrorDomain const kSSHErrorDomain = @"SSHBridge";
 static os_log_t gSSHLog(void) {
     static os_log_t log;
@@ -99,6 +102,10 @@ static NSString *hexTail(NSString *s) {
 @property (assign) ssh_channel chan;
 @property (nonatomic, copy) void (^tunReceiver)(NSData *);
 @property (nonatomic) int tunMTU;
+- (instancetype)initOpening:(ssh_channel)c;
+- (BOOL)answered;
+- (void)openSettled;
+- (void)discard;
 - (BOOL)installTunReceiver:(void (^)(NSData *))receiver mtu:(int)mtu;
 @end
 
@@ -124,8 +131,48 @@ static int tunIncoming(ssh_session session, ssh_channel channel, void *bytes, ui
     }
     return (int)len;
 }
+// The answer to a channel open. It arrives inside whichever libssh call happens to
+// parse the packet, so this only records it; the session acts on it afterwards.
+static void channelAnswered(ssh_session session, ssh_channel channel, bool success, void *context);
+
 @implementation SSHChannel {
     struct ssh_channel_callbacks_struct _tunCallbacks;
+    struct ssh_channel_callbacks_struct _openCallbacks;
+    SSHChannelOpenState _answer;
+    BOOL _abandoned;    // closed by its owner before the server answered
+}
+- (instancetype)initOpening:(ssh_channel)c {
+    if ((self = [self initWithChannel:c])) {
+        _answer = SSHChannelOpenStateOpening;
+        _openCallbacks.userdata = (__bridge void *)self;
+        _openCallbacks.channel_open_response_function = channelAnswered;
+        ssh_callbacks_init(&_openCallbacks);
+        ssh_set_channel_callbacks(c, &_openCallbacks);
+    }
+    return self;
+}
+static void channelAnswered(ssh_session session, ssh_channel channel, bool success, void *context) {
+    (void)session; (void)channel;
+    SSHChannel *owner = (__bridge SSHChannel *)context;
+    owner->_answer = success ? SSHChannelOpenStateOpen : SSHChannelOpenStateFailed;
+}
+- (SSHChannelOpenState)openState {
+    return _chan && !_abandoned ? _answer : SSHChannelOpenStateFailed;
+}
+- (BOOL)answered { return _answer != SSHChannelOpenStateOpening; }
+/// The server has answered: libssh must not keep a pointer to this object, whose
+/// owner may now drop it at any time. Never called from inside the callback, which
+/// runs while libssh is walking the list this removes from.
+- (void)openSettled {
+    if (_chan) ssh_remove_channel_callbacks(_chan, &_openCallbacks);
+    if (_abandoned) {
+        _abandoned = NO;
+        [self close];
+    }
+}
+/// Free the channel with no goodbye, because the session is going away.
+- (void)discard {
+    if (_chan) { ssh_channel_free(_chan); _chan = NULL; }
 }
 - (BOOL)installTunReceiver:(void (^)(NSData *))receiver mtu:(int)mtu {
     _tunReceiver = [receiver copy];
@@ -146,9 +193,12 @@ static int tunIncoming(ssh_session session, ssh_channel channel, void *bytes, ui
     int rc = libsshx_channel_write_tun(_chan, frame, (uint32_t)packet.length + 4);
     return rc > 0 ? 1 : rc;
 }
-- (instancetype)initWithChannel:(ssh_channel)c { if ((self = [super init])) _chan = c; return self; }
+- (instancetype)initWithChannel:(ssh_channel)c {
+    if ((self = [super init])) { _chan = c; _answer = SSHChannelOpenStateOpen; }
+    return self;
+}
 - (NSInteger)read:(void *)buffer maxLength:(NSInteger)len {
-    if (!_chan) return -1;
+    if (self.openState != SSHChannelOpenStateOpen) return -1;
     // Contract: >0 data, 0 when nothing is buffered yet (would-block), 0 at EOF
     // (isEOF turns true), negative on hard error. SSH_EOF maps to the EOF case.
     int n = ssh_channel_read_nonblocking(_chan, buffer, (uint32_t)len, 0);
@@ -157,14 +207,14 @@ static int tunIncoming(ssh_session session, ssh_channel channel, void *bytes, ui
     return n;   // >0 data, 0 nothing yet, SSH_ERROR(-1) hard error
 }
 - (NSInteger)write:(const void *)buffer length:(NSInteger)len {
-    if (!_chan) return -1;
+    if (self.openState != SSHChannelOpenStateOpen) return -1;
     int n = ssh_channel_write(_chan, buffer, (uint32_t)len);
     return n == SSH_AGAIN ? 0 : n;
 }
 - (BOOL)isEOF { return _chan ? (ssh_channel_is_eof(_chan) != 0) : YES; }
-- (BOOL)isClosed { return _chan == NULL; }
+- (BOOL)isClosed { return _chan == NULL || _abandoned; }
 - (BOOL)sendEOF {
-    if (!_chan) return NO;
+    if (self.openState != SSHChannelOpenStateOpen) return NO;
     // SSH_AGAIN is possible in the session's non-blocking data mode: the EOF
     // message didn't fit in the outgoing buffer yet. Reported as NO (retryable)
     // rather than swallowed, because a channel that silently never sends EOF is a
@@ -172,7 +222,16 @@ static int tunIncoming(ssh_session session, ssh_channel channel, void *bytes, ui
     return ssh_channel_send_eof(_chan) == SSH_OK;
 }
 - (void)close {
-    if (_chan) { ssh_channel_close(_chan); ssh_channel_free(_chan); _chan = NULL; }
+    if (!_chan) return;
+    if (_answer == SSHChannelOpenStateOpening) {
+        // The session holds this object until the server answers (settleOpens).
+        _abandoned = YES;
+        return;
+    }
+    // A refused channel has no number at the server to close.
+    if (_answer == SSHChannelOpenStateOpen) ssh_channel_close(_chan);
+    ssh_channel_free(_chan);
+    _chan = NULL;
 }
 - (void)dealloc {
     // Do NOT touch libssh here: dealloc runs on whatever thread releases the last
@@ -231,6 +290,17 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
     // every surviving wrapper before ssh_free reclaims its channel pointers.
     NSHashTable<SSHChannel *> *_channels;
     SSHChannel *_tun; // libssh retains the callback pointer until channel teardown
+    // Channels the server hasn't answered for. STRONG: libssh holds a callback
+    // pointer to each, and one its owner gave up on must still be closed if the
+    // answer turns out to be yes.
+    NSMutableSet<SSHChannel *> *_opening;
+    // libssh counts every packet on the session here.
+    struct ssh_counter_struct _packets;
+    NSMutableData *_pollSet;
+    uint64_t _sweptPackets;       // in_packets when the last wait returned
+    uint64_t _keepaliveMark;      // in_packets when the last keepalive went out
+    BOOL _keepaliveOutstanding;
+    int _unansweredKeepalives;
 }
 
 + (void)initialize {
@@ -253,6 +323,7 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
         _wakePipe[1] = -1;
         _wakeLock = OS_UNFAIR_LOCK_INIT;
         _channels = [NSHashTable weakObjectsHashTable];
+        _opening = [NSMutableSet set];
     }
     return self;
 }
@@ -275,6 +346,7 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
     if (!_session) { if (error) *error = sshErr(@"Couldn't initialise the SSH session."); return NO; }
     _host = [host copy];
     _port = port;
+    ssh_set_counters(_session, NULL, &_packets);
 
     unsigned int p = (unsigned int)port;
     long tmo = (long)seconds;
@@ -346,15 +418,49 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
     return name ? @(name) : nil;
 }
 
-- (NSInteger)hostKeyLength {
-    // The wire-blob length in bytes (what libssh2 reported as klen), recovered
-    // from the base64 export — libssh has no public blob-length getter.
-    if (!_hostKey) return 0;
+- (NSData *)hostKeyBlob {
+    if (!_hostKey) return nil;
     char *b64 = NULL;
-    if (ssh_pki_export_pubkey_base64(_hostKey, &b64) != SSH_OK || !b64) return 0;
+    if (ssh_pki_export_pubkey_base64(_hostKey, &b64) != SSH_OK || !b64) return nil;
     NSData *blob = [[NSData alloc] initWithBase64EncodedString:@(b64) options:0];
     ssh_string_free_char(b64);
-    return (NSInteger)blob.length;
+    return blob;
+}
+
+- (NSInteger)hostKeyLength {
+    return (NSInteger)[self hostKeyBlob].length;
+}
+
+- (NSInteger)hostKeyRSABits {
+    NSData *blob = [self hostKeyBlob];
+    return blob ? [SSHSession rsaBitsInKeyBlob:blob] : 0;
+}
+
++ (NSInteger)rsaBitsInKeyBlob:(NSData *)blob {
+    const uint8_t *cursor = blob.bytes;
+    NSUInteger remaining = blob.length;
+    // RFC 4253 encodes an RSA key as three length-prefixed fields: name,
+    // exponent and modulus. Ignore the mpint's leading sign byte.
+    uint32_t length = 0;
+    for (int field = 0; field < 3; field++) {
+        if (remaining < 4) return 0;
+        length = ((uint32_t)cursor[0] << 24) | ((uint32_t)cursor[1] << 16) |
+                 ((uint32_t)cursor[2] << 8) | cursor[3];
+        cursor += 4;
+        remaining -= 4;
+        if (length > remaining) return 0;
+        if (field == 0 && (length != 7 || memcmp(cursor, "ssh-rsa", 7) != 0)) return 0;
+        if (field < 2) {
+            cursor += length;
+            remaining -= length;
+        }
+    }
+    while (length && *cursor == 0) {
+        cursor++;
+        length--;
+    }
+    if (!length) return 0;
+    return (NSInteger)(length - 1) * 8 + (32 - __builtin_clz((unsigned int)*cursor));
 }
 
 - (NSDictionary<NSString *, NSString *> *)negotiatedMethods {
@@ -506,7 +612,9 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
 }
 
 - (void)enterDataMode {
-    if (_session) ssh_set_blocking(_session, 0);
+    if (!_session) return;
+    ssh_set_blocking(_session, 0);
+    _sweptPackets = _packets.in_packets;   // the handshake's own packets are old news
 }
 
 - (BOOL)authPasswordForUser:(NSString *)user password:(NSString *)password error:(NSError **)error {
@@ -694,24 +802,66 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
     return YES;
 }
 
-/// Channel-open is a short multi-step exchange; do it blocking so we don't have
-/// to spin on SSH_AGAIN, then the session returns to its (non-blocking) data mode.
+/// Release every channel the server has answered for since the last call, closing
+/// those whose owner had already given up.
+- (void)settleOpens {
+    for (SSHChannel *channel in _opening.allObjects) {
+        if (channel.answered) {
+            [_opening removeObject:channel];
+            [channel openSettled];
+        }
+    }
+}
+
+/// Open a channel and wait for the answer. The session is blocking for the duration,
+/// so nothing else on it moves: fine for a session with one user, wrong for one
+/// carrying unrelated flows (see beginDirectTCPIPToHost:port:error:).
 - (SSHChannel *)openChannelBlocking:(int (^)(ssh_channel))open
                             failure:(NSString *)failureMessage
                               error:(NSError **)error {
     if (!_session) { if (error) *error = sshErr(failureMessage); return nil; }
+    [self settleOpens];
+    ssh_channel c = ssh_channel_new(_session);
+    if (!c) { if (error) *error = sshErrDetail(failureMessage, _session); return nil; }
+    SSHChannel *channel = [[SSHChannel alloc] initOpening:c];
     int wasNonBlocking = (ssh_is_blocking(_session) == 0);
     if (wasNonBlocking) ssh_set_blocking(_session, 1);
-    ssh_channel c = ssh_channel_new(_session);
-    int rc = c ? open(c) : SSH_ERROR;
+    int rc = open(c);
     if (wasNonBlocking) ssh_set_blocking(_session, 0);
     if (rc != SSH_OK) {
-        if (c) ssh_channel_free(c);
         if (error) *error = sshErrDetail(failureMessage, _session);
+        if (rc == SSH_AGAIN) {
+            // Timed out, which is not a refusal: the server may still say yes.
+            [_opening addObject:channel];
+            [channel close];
+        } else {
+            [channel discard];
+        }
         return nil;
     }
-    SSHChannel *channel = [[SSHChannel alloc] initWithChannel:c];
+    [channel openSettled];
     [_channels addObject:channel];
+    return channel;
+}
+
+- (SSHChannel *)beginDirectTCPIPToHost:(NSString *)host port:(int)port error:(NSError **)error {
+    NSString *failureMessage = @"Couldn't open the SSH forwarding channel.";
+    if (!_session) { if (error) *error = sshErr(failureMessage); return nil; }
+    ssh_channel c = ssh_channel_new(_session);
+    if (!c) { if (error) *error = sshErrDetail(failureMessage, _session); return nil; }
+    SSHChannel *channel = [[SSHChannel alloc] initOpening:c];
+    int wasBlocking = ssh_is_blocking(_session);
+    if (wasBlocking) ssh_set_blocking(_session, 0);
+    int rc = ssh_channel_open_forward(c, host.UTF8String, port, "127.0.0.1", 0);
+    if (wasBlocking) ssh_set_blocking(_session, 1);
+    if (rc != SSH_OK && rc != SSH_AGAIN) {
+        if (error) *error = sshErrDetail(failureMessage, _session);
+        [channel discard];
+        return nil;
+    }
+    [_channels addObject:channel];
+    [_opening addObject:channel];
+    [self settleOpens];
     return channel;
 }
 
@@ -797,6 +947,7 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
 /// Returns -1 only when the session is genuinely gone.
 - (int)pumpWithoutWaiting {
     int rc = ssh_event_dopoll(_event, 0);
+    [self settleOpens];
     if (rc == SSH_OK || rc == SSH_AGAIN) return 0;
     // SSH_ERROR: a disconnected session reports it here, and it is the only signal
     // this loop gets — libssh has no "is the transport up" predicate. Distinguish a
@@ -814,6 +965,19 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
 }
 
 - (int)waitForActivityWithTimeoutMs:(int)ms {
+    return [self waitForActivityWithTimeoutMs:ms watching:NULL count:0];
+}
+
+- (int)waitForActivityWithTimeoutMs:(int)ms watching:(struct pollfd *)watched count:(NSUInteger)watchedCount {
+    int rc = [self pollWithTimeoutMs:ms watching:watched count:watchedCount];
+    // Everything parsed up to here is what the caller's next sweep will see.
+    // Anything parsed after it may be missed by that sweep.
+    _sweptPackets = _packets.in_packets;
+    return rc;
+}
+
+- (int)pollWithTimeoutMs:(int)ms watching:(struct pollfd *)watched count:(NSUInteger)watchedCount {
+    for (NSUInteger i = 0; i < watchedCount; i++) watched[i].revents = 0;
     if (!_session) return -1;
     if (![self prepareEventAndWakePipe]) return -1;
 
@@ -839,7 +1003,10 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
     socket_t sfd = ssh_get_fd(_session);
     if (sfd < 0) return -1;
 
-    struct pollfd fds[2];
+    // Two slots of ours, then the caller's.
+    size_t bytes = (2 + watchedCount) * sizeof(struct pollfd);
+    if (_pollSet.length < bytes) _pollSet = [NSMutableData dataWithLength:bytes * 2];
+    struct pollfd *fds = _pollSet.mutableBytes;
     nfds_t count = 0;
     fds[count].fd = sfd;
     fds[count].events = POLLIN;
@@ -851,21 +1018,25 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
         fds[count].events |= POLLOUT;
     }
     count++;
-    if (_wakePipe[0] >= 0) {
-        fds[count].fd = _wakePipe[0];
-        fds[count].events = POLLIN;
-        fds[count].revents = 0;
-        count++;
-    }
+    fds[count].fd = _wakePipe[0];       // -1, and so ignored, when there is no pipe
+    fds[count].events = POLLIN;
+    fds[count].revents = 0;
+    count++;
+    if (watchedCount) memcpy(fds + count, watched, watchedCount * sizeof(struct pollfd));
+    count += (nfds_t)watchedCount;
+
+    BOOL unswept = _packets.in_packets != _sweptPackets;
+    if (unswept) ms = 0;
 
     int pr;
     do { pr = poll(fds, count, ms); } while (pr < 0 && errno == EINTR);
     if (pr < 0) {
         return ssh_is_connected(_session) ? 0 : -1;
     }
-    if (count == 2 && (fds[1].revents & POLLIN)) [self drainWakePipe];
-    if (pr == 0) return 0;                  // the ceiling expired with nothing to do
-    if (fds[0].revents == 0) return 1;      // only the wake fired — release the queue
+    if (fds[1].revents & POLLIN) [self drainWakePipe];
+    if (watchedCount) memcpy(watched, fds + 2, watchedCount * sizeof(struct pollfd));
+    if (pr == 0) return unswept ? 1 : 0;    // the ceiling expired with nothing to do
+    if (fds[0].revents == 0) return 1;      // a wake or the caller's — release the queue
 
     // Data (or a hang-up) on the session socket: let libssh turn it into packets.
     // POLLHUP/POLLERR arrive whether or not they were asked for, and the pump is
@@ -890,14 +1061,33 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
 }
 
 - (BOOL)sendKeepalive {
-    if (!_session) return NO;
-    return libsshx_send_keepalive(_session) == SSH_OK;
+    if (!_session || !ssh_is_connected(_session)) return NO;
+    if (_keepaliveOutstanding) {
+        if (_packets.in_packets != _keepaliveMark) _unansweredKeepalives = 0;
+        else if (++_unansweredKeepalives >= kUnansweredKeepaliveLimit) return NO;
+    }
+    _keepaliveOutstanding = YES;
+    _keepaliveMark = _packets.in_packets;   // before sending: the reply can land inside it
+
+    // libssh allows one global request at a time and reports neither "sent" nor
+    // "answered" from a non-blocking session. After a reply, the next call only
+    // collects it and sends nothing, so ask again; the packet count says which
+    // happened. With the last one still unanswered no second request can go, so an
+    // SSH_MSG_IGNORE keeps the path's NAT and firewall state alive instead.
+    uint64_t sent = _packets.out_packets;
+    libsshx_send_keepalive(_session);
+    if (_packets.out_packets == sent) libsshx_send_keepalive(_session);
+    if (_packets.out_packets == sent) ssh_send_ignore(_session, "");
+    return ssh_is_connected(_session) != 0;
 }
 
 - (void)disconnect {
     // All callers serialize disconnect with channel operations. Closing here
     // clears each wrapper's pointer BEFORE the parent session frees its memory,
     // so a queued read/write/close after teardown safely sees a closed channel.
+    // One still opening has nothing to say goodbye to, and no answer is coming.
+    for (SSHChannel *channel in _opening) [channel discard];
+    [_opening removeAllObjects];
     for (SSHChannel *channel in _channels.allObjects) [channel close];
     [_channels removeAllObjects];
     _tun = nil;
@@ -922,6 +1112,10 @@ static int scopedCarrier(NSString *host, int port, unsigned int index, int timeo
         ssh_free(_session);
         _session = NULL;
     }
+    _packets = (struct ssh_counter_struct){ 0 };
+    _sweptPackets = 0;
+    _keepaliveOutstanding = NO;
+    _unansweredKeepalives = 0;
     if (_scopedCarrier >= 0) { close(_scopedCarrier); _scopedCarrier = -1; }
     _fp = nil;
 }

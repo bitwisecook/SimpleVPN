@@ -173,6 +173,22 @@ nonisolated enum BiometricCredentialStore {
     }
 }
 
+/// The Touch ID keychain as the per-vault secret stores see it
+/// (`KDBXMasterPasswordStore`, `PassboltPassphraseStore`), so a test can hand them
+/// one that lives in memory and never touches the keychain of whoever runs it.
+nonisolated struct RememberedSecretKeychain: Sendable {
+    var exists: @Sendable (_ account: String) -> Bool
+    var save: @Sendable (_ account: String, BiometricCredentialStore.ProtectedCredentials) throws -> Void
+    var load: @Sendable (_ account: String, LAContext) throws -> BiometricCredentialStore.ProtectedCredentials
+    var delete: @Sendable (_ account: String) -> Void
+
+    static let touchID = RememberedSecretKeychain(
+        exists: { BiometricCredentialStore.exists(profile: $0) },
+        save: { try BiometricCredentialStore.save(profile: $0, $1) },
+        load: { try BiometricCredentialStore.load(profile: $0, context: $1) },
+        delete: { BiometricCredentialStore.delete(profile: $0) })
+}
+
 /// Serves credentials from the Touch ID-protected store: ONE fingerprint releases
 /// username + password and, when a TOTP secret is stored, the current one-time
 /// code — computed locally so the whole sign-in is covered by the one prompt.

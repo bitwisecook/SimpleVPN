@@ -155,10 +155,13 @@ extension VPNController {
             routes.forgetSession(id)
             dns.forgetSession(id)
             pushedNetworkState[id] = nil
+            pushedProxyIntents[id] = nil
+            proxies.forgetSession(id)
         }
         networkStateSamples.invalidate()
         routes.reconcileGateway()
         dns.reconcile()
+        proxies.reconcile()
     }
 
     /// The user picked a new default-gateway owner. (Delegates the atomic switch.)
@@ -297,8 +300,10 @@ extension VPNController {
 
     /// Recompute, for every profile, the destinations *other* profiles route into
     /// it (the target side of `.overVPN`), write them to its providerConfiguration,
-    /// and reconnect it if the set changed while live.
-    private func syncIncludes() async {
+    /// and reconnect it if the set changed while live. `reconnecting: false` leaves a
+    /// live session alone — for a repair nobody just asked for, which then applies
+    /// the next time that VPN connects.
+    func syncIncludes(reconnecting: Bool = true) async {
         for target in profiles {
             // A kind whose routes we don't own can't be handed a destination
             // (VPNKind.canAcceptRoutedInTraffic — Tailscale's netmap decides what a
@@ -307,23 +312,19 @@ extension VPNController {
             // a rule stored before that check existed must not keep reconnecting a
             // VPN to install routes its engine will ignore.
             guard target.kind.canAcceptRoutedInTraffic else { continue }
-            let dests: [RouteDest] = profiles
-                .filter { $0.id != target.id }
-                .flatMap { routingRules(for: $0.id) }
-                .filter { $0.enabled && $0.action == .overVPN(profileID: target.id) }
-                .compactMap { $0.routeDest }
+            let dests = RouteDestStore.routed(into: target.id, by: profiles.map { ($0.id, routingRules(for: $0.id)) })
             guard let mgr = managers[target.id],
                   let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else { continue }
             var conf = proto.providerConfiguration ?? [:]
-            let newBlob = RouteDestStore.encode(dests)
-            let oldBlob = conf["routingIncludes"] as? Data
-            if newBlob == oldBlob { continue }              // no change for this target
-            if let newBlob { conf["routingIncludes"] = newBlob } else { conf.removeValue(forKey: "routingIncludes") }
+            // Compare destinations, not bytes: JSON key order varies between launches.
+            let saved = RouteDestStore.decode(from: conf["routingIncludes"] as? Data)
+            if Set(saved.map(\.cidr)) == Set(dests.map(\.cidr)) { continue }   // no change for this target
+            if let newBlob = RouteDestStore.encode(dests) { conf["routingIncludes"] = newBlob } else { conf.removeValue(forKey: "routingIncludes") }
             proto.providerConfiguration = conf
             mgr.protocolConfiguration = proto
             try? await mgr.saveToPreferences()
             try? await mgr.loadFromPreferences()
-            await reconnectIfActive(target.id)
+            if reconnecting { await reconnectIfActive(target.id) }
         }
     }
 

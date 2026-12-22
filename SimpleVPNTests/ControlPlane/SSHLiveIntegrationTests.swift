@@ -300,10 +300,20 @@ nonisolated final class LiveSSHServer: @unchecked Sendable {
         reap()
     }
 
+    /// Freeze the processes that own the sessions. The kernel goes on acknowledging
+    /// their TCP data, so nothing at that level ever reports a problem: the shape of a
+    /// server that is there and will never answer again.
+    func freezeSessions() {
+        for victim in Self.descendants(of: process.processIdentifier) { kill(victim, SIGSTOP) }
+    }
+
     func stop() {
         let pid = process.processIdentifier
         guard pid > 0 else { return }
-        for victim in Self.descendants(of: pid).reversed() { kill(victim, SIGTERM) }
+        for victim in Self.descendants(of: pid).reversed() {
+            kill(victim, SIGTERM)
+            kill(victim, SIGCONT)
+        }
         kill(pid, SIGTERM)
         reap()
     }
@@ -506,14 +516,85 @@ nonisolated final class EchoTarget: @unchecked Sendable {
     }
 }
 
+/// A listener whose accept queue is full, so the next connection to it is neither
+/// accepted nor refused: a filtered address, without leaving loopback. Once `drain`
+/// makes room, the connection that was waiting succeeds — late.
+nonisolated final class UnansweringTarget: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private var fillers: [Int32] = []
+
+    init() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var addr = Self.address(0)
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ready = withUnsafeMutablePointer(to: &addr) { raw in
+            raw.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, size) == 0 && listen(fd, 1) == 0 && getsockname(fd, $0, &size) == 0
+            }
+        }
+        listenFD = fd
+        port = UInt16(bigEndian: addr.sin_port)
+        guard ready else { close(fd); throw POSIXError(.EADDRINUSE) }
+        for _ in 0..<64 {
+            let client = socket(AF_INET, SOCK_STREAM, 0)
+            _ = fcntl(client, F_SETFL, O_NONBLOCK)
+            var to = Self.address(port)
+            _ = withUnsafePointer(to: &to) { raw in
+                raw.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, size) }
+            }
+            var ready = pollfd(fd: client, events: Int16(POLLOUT), revents: 0)
+            guard poll(&ready, 1, 300) > 0 else { close(client); return }
+            fillers.append(client)
+        }
+        throw POSIXError(.ENOBUFS)   // the queue never filled, so this proves nothing
+    }
+
+    deinit { for fd in fillers + [listenFD] { close(fd) } }
+
+    /// Accept until the SSH server's own connection arrives.
+    func acceptLate(within seconds: Double) -> Int32? {
+        let ours = Set(fillers.map { Self.port(of: $0, peer: false) })
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            var ready = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            guard poll(&ready, 1, 100) > 0 else { continue }
+            let fd = accept(listenFD, nil, nil)
+            if fd >= 0, !ours.contains(Self.port(of: fd, peer: true)) { return fd }
+            if fd >= 0 { close(fd) }
+        }
+        return nil
+    }
+
+    private static func address(_ port: UInt16) -> sockaddr_in {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return addr
+    }
+
+    private static func port(of fd: Int32, peer: Bool) -> UInt16 {
+        var addr = sockaddr_in()
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) { raw in
+            raw.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                peer ? getpeername(fd, $0, &size) : getsockname(fd, $0, &size)
+            }
+        }
+        return UInt16(bigEndian: addr.sin_port)
+    }
+}
+
 // MARK: - The session harness
 
 /// The SSH Network Tunnel's data pump, reduced to what a test can drive: one
 /// serial queue owning the libssh session, a self-rescheduling reader step that
-/// drains every channel and then blocks in `ssh_event_dopoll`, and writers that
-/// arrive from other threads. It is deliberately the SAME SHAPE as
-/// `SSHNetworkTunnelEngine.readerStep`/`writeAll` — including the poll ceiling —
-/// because the property under test is a property of that shape.
+/// drains every channel and then waits in the bridge, and work that arrives from
+/// other threads (as the engine's dials do; its flows are watched by the wait itself,
+/// which this harness does not model). The engine is not in this test bundle's
+/// reach: `Tools/SSHNetworkTunnel/check.py` runs the real one against a real sshd.
 nonisolated final class LiveSessionHarness: @unchecked Sendable {
     /// Matches SSHNetworkTunnelEngine.pollCeilingMs. If the wake pipe fails, this
     /// is exactly the latency a writer inherits.
@@ -578,8 +659,7 @@ nonisolated final class LiveSessionHarness: @unchecked Sendable {
         sshQueue.async { [weak self] in self?.readerStep() }
     }
 
-    /// Exactly `SSHNetworkTunnelEngine.drainChannels` minus the socketpair: read
-    /// every open channel until it says "nothing more right now".
+    /// `SSHNetworkTunnelEngine.serviceFlows` minus the socketpair: read every open channel until it says "nothing more right now".
     private func drain() {
         lock.lock(); let live = Array(sinks.values); lock.unlock()
         guard !live.isEmpty else { return }
@@ -613,8 +693,7 @@ nonisolated final class LiveSessionHarness: @unchecked Sendable {
         return channel
     }
 
-    /// One write, the way `SSHNetworkTunnelEngine.writeAll` does it: wake the poll,
-    /// then take the session queue. The returned latency is the time to ACQUIRE the
+    /// One write from another thread: wake the poll, then take the session queue. The returned latency is the time to ACQUIRE the
     /// queue — the number the self-pipe exists to keep small.
     func write(_ channel: SSHChannel, _ bytes: [UInt8]) -> (latency: Double, written: Int) {
         let started = DispatchTime.now()
@@ -1637,17 +1716,127 @@ nonisolated struct SSHLiveIntegrationTests {
         }
         #expect(!harness.sessionLost, "the session died while being kept alive")
 
-        // The server ANSWERED (reply requested), which is the half that detects a
-        // peer that has gone away — and it is visible in sshd's own log.
-        let log = server.log()
-        #expect(log.contains("keepalive@openssh.com"),
-                "sshd never logged the keepalive global request")
+        // EVERY one was a request the server saw. libssh reports success either way,
+        // and used to send only every second one from a non-blocking session.
+        let logged = server.log().components(separatedBy: "keepalive@openssh.com").count - 1
+        #expect(logged >= 5, "sshd logged only \(logged) of 5 keepalives")
 
         // And the session is still usable afterwards — a keepalive that corrupted
         // the session state would show up exactly here.
         #expect(harness.writeAll(channel, Array("after-idle".utf8)))
         #expect(Loopback.wait(upTo: 10) { harness.received(channel).count == 10 })
         harness.closeChannels()
+    }
+
+    @Test(.enabled(if: LiveSSHFixture.isAvailable))
+    func aServerThatStopsAnsweringKeepalivesIsDeclaredDead() throws {
+        let fixture = try fixture()
+        let server = try LiveSSHServer(fixture: fixture)
+        defer { server.stop() }
+        let session = try connected(to: server, fixture)
+        let harness = LiveSessionHarness(session: session)
+        harness.start()
+        defer { harness.stop(); session.disconnect() }
+
+        for _ in 0..<4 {
+            #expect(harness.sendKeepalive(), "a server that answers was declared dead")
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        server.freezeSessions()
+        var sent = 0
+        while sent < 10, harness.sendKeepalive() {
+            sent += 1
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        #expect((3...4).contains(sent), "gave up after \(sent) keepalives; expected three unanswered")
+        #expect(!harness.sessionLost, "the socket reported the loss, so the keepalive proved nothing")
+    }
+
+    // MARK: 5b — opening a channel without waiting
+
+    @Test(.enabled(if: LiveSSHFixture.isAvailable))
+    func anUnansweredChannelOpenDelaysNobodyAndALateOneIsClosed() throws {
+        let fixture = try fixture()
+        let server = try LiveSSHServer(fixture: fixture)
+        defer { server.stop() }
+        let echo = try EchoTarget(mode: .immediate)
+        defer { echo.shutdownTarget() }
+        let silent = try UnansweringTarget()
+        let session = try connected(to: server, fixture)
+        defer { session.disconnect() }
+
+        /// Turn the session over until the channel has its answer.
+        func settle(_ channel: SSHChannel, within seconds: Double) -> SSHChannelOpenState {
+            let deadline = Date().addingTimeInterval(seconds)
+            while channel.openState == .opening, Date() < deadline {
+                if session.waitForActivity(withTimeoutMs: 20) < 0 { break }
+            }
+            return channel.openState
+        }
+
+        let stuck = try session.beginDirectTCPIP(toHost: "127.0.0.1", port: Int32(silent.port))
+        #expect(settle(stuck, within: 0.5) == .opening)
+        var byte: UInt8 = 0
+        #expect(stuck.read(&byte, maxLength: 1) < 0, "a channel still opening was readable")
+
+        let started = Date()
+        let live = try session.beginDirectTCPIP(toHost: "127.0.0.1", port: Int32(echo.port))
+        #expect(settle(live, within: 5) == .open)
+        #expect(Date().timeIntervalSince(started) < 1, "one open waited for another's answer")
+
+        // Refused, as distinct from unanswered.
+        let closedPort = try #require(Loopback.freePort())
+        let refused = try session.beginDirectTCPIP(toHost: "127.0.0.1", port: Int32(closedPort))
+        #expect(settle(refused, within: 5) == .failed)
+        refused.close()
+
+        // Give up, then let the server succeed: it must be told to close.
+        stuck.close()
+        #expect(stuck.isClosed())
+        let late = try #require(silent.acceptLate(within: 7), "the server never connected late")
+        defer { close(late) }
+        var closedByServer = false
+        let deadline = Date().addingTimeInterval(5)
+        while !closedByServer, Date() < deadline {
+            #expect(session.waitForActivity(withTimeoutMs: 20) >= 0)
+            closedByServer = recv(late, &byte, 1, MSG_DONTWAIT) == 0
+        }
+        #expect(closedByServer, "a channel confirmed after its owner gave up stayed open at the server")
+
+        // And the session is none the worse.
+        #expect(live.write([1], length: 1) == 1)
+        var got = 0
+        while got == 0, Date() < deadline.addingTimeInterval(5) {
+            _ = session.waitForActivity(withTimeoutMs: 20)
+            got = live.read(&byte, maxLength: 1)
+        }
+        #expect(got == 1 && byte == 1)
+        live.close()
+    }
+
+    @Test(.enabled(if: LiveSSHFixture.isAvailable))
+    func theWaitAlsoEndsForTheCallersOwnDescriptors() throws {
+        let fixture = try fixture()
+        let server = try LiveSSHServer(fixture: fixture)
+        defer { server.stop() }
+        let session = try connected(to: server, fixture)
+        defer { session.disconnect() }
+        while session.waitForActivity(withTimeoutMs: 100) == 1 {}
+
+        var pair: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { close(pair[0]); close(pair[1]) }
+        var watched = [pollfd(fd: -1, events: 0, revents: 0),
+                       pollfd(fd: pair[0], events: Int16(POLLIN), revents: 0)]
+        #expect(session.waitForActivity(withTimeoutMs: 50, watching: &watched, count: 2) == 0)
+        #expect(watched[1].revents == 0)
+
+        #expect(send(pair[1], "x", 1, 0) == 1)
+        let started = Date()
+        #expect(session.waitForActivity(withTimeoutMs: 5000, watching: &watched, count: 2) == 1)
+        #expect(Date().timeIntervalSince(started) < 1)
+        #expect(watched[1].revents & Int16(POLLIN) != 0)
+        #expect(watched[0].revents == 0)
     }
 
     // MARK: 6 — compression

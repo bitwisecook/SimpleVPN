@@ -626,9 +626,9 @@ entitled to?*
 | Backend | Servers | `matchDomains` | `searchDomains` |
 |---|---|---|---|
 | OpenVPN / OpenConnect, **owning the default** | the pushed servers | `[""]` — every lookup | the pushed search domains |
-| OpenVPN / OpenConnect, **split or demoted** | the pushed servers | **the search domains only** | the pushed search domains |
+| OpenVPN / OpenConnect, **split or demoted** | the pushed servers | **the search domains only** (OpenConnect: the gateway's split-DNS list too) | the pushed search domains |
 | OpenVPN / OpenConnect, split with **no** search domains | — | — | **DNS is not asserted at all** |
-| WireGuard | `DNS=` | `[""]`, or the search domains when demoted | `wg.search-domains` (**ours** — `wg-quick` has no key) |
+| WireGuard | `DNS=` | `[""]`, or the search domains when demoted | `wg.search-domains` (the non-IP entries of `DNS=`) |
 | Proxy Tunnel / SSH Network Tunnel | the config's resolvers | `[""]`, or the search domains when demoted | `px.search-domains` / `sshnet.search-domains` |
 | Tailscale | the netmap's nameservers (empty ⇒ *nothing asserted*) | the netmap's `matchDomains`, if any | the netmap's search domains |
 
@@ -638,8 +638,9 @@ Four consequences worth naming:
    resolvers to its own search domains; with no search domains there is nothing safe to scope to, so
    the tunnel's DNS is left off entirely rather than being narrowed to a guess. That rule now applies
    to all six packet-tunnel kinds, because the three that had no search list have one.
-2. **The three kinds whose formats have no search-domain field carry one of ours.** `wg-quick`'s
-   `DNS=` line holds resolvers only, and a proxy or an SSH server pushes nothing at all — so
+2. **Three kinds store a search list of their own.** `wg-quick` puts search domains on the `DNS=`
+   line among the resolvers (import separates them, export joins them again), and a proxy or an SSH
+   server pushes nothing at all — so
    `WireGuardConfig.searchDomains`, `ProxyTunnelConfig.searchDomains` and
    `SSHNetworkTunnelConfig.searchDomains` are SimpleVPN's own keys, normalised and validated in one
    place (`DNSSearchDomains`, `Shared/DNSApply.swift`) so a domain cannot be spelled three ways
@@ -699,10 +700,13 @@ after we have applied them, so routes exist before `CONNECTED` is emitted, and t
 ### 4.6 Pause — two shapes, and the safe one is the default
 
 `pause:hold` closes the transport but **keeps the routes**, so traffic blackholes; `pause:bypass`
-re-applies the settings with `includingRoutes: NO`, which keeps the interface's addresses and MTU but
-drops every route and all DNS, handing traffic to the physical interface. Hold is the safe default and
-bypass is the explicit one, for the obvious reason. `resume` re-applies with routes and resumes the
-engine — the TLS session is kept, so no re-sign-in. This is an OpenVPN-only path today
+sets `NetworkSettingsWriter`'s bypass, which keeps the interface's addresses and MTU but drops every
+route, all DNS and the proxy, handing traffic to the physical interface. The writer goes on composing
+and keeping engine updates and route/DNS overrides while it is bypassed, so nothing puts a route back
+early and `resume` restores exactly what was in force. The settings go in *before* the engine pauses:
+if macOS refuses them, the VPN was never paused. Under `ForceKeepInsideVPN` the extension refuses
+`pause:bypass`. `resume` turns the bypass off and resumes the engine — the TLS session is kept, so no
+re-sign-in; if that apply fails the engine still resumes and its new tun build applies them again. This is an OpenVPN-only path today
 (`withBridge`); every other engine replies "error: not connected".
 
 ---
@@ -778,8 +782,18 @@ Five things in that picture are the ones a reader would not guess:
 **MDM is enforced in the extension, not the app.** `ForceKeepInsideVPN` and `DisableDivertRules` both
 drop every `.outside` divert; only `DisableDivertRules` drops the inbound ones, because under
 `ForceKeepInsideVPN` the traffic still stays inside *a* VPN. `ForceKeepInsideVPN` additionally forces
-`allowUnusedAddrFamilies = .block` on the OpenVPN engine. The flags arrive as session options, so a
+`allowUnusedAddrFamilies = .block` on the OpenVPN engine, and drops an OpenConnect gateway's
+split-exclude list. The flags arrive as session options, so a
 profile saved before the policy was pushed cannot leak.
+
+**A blocked address family is captured, not just refused** (`SVPApplyFamilyBlocks`,
+`Shared/SVPTunnelSettings.h`). `block-ipv4`/`block-ipv6` and "block unused" reach the bridge through
+`tun_builder_set_allow_family`. A blocked family the server assigned no address gets a placeholder
+address and a default route, and the packet pump discards what arrives; the user's diverts and the
+local networks (when allowed) stay carved out. A family that *was* assigned an address is carried, as
+openvpn3 specifies; `ForceKeepInsideVPN` adds the default route the server left out of it. None of
+this applies to a split or demoted tunnel: it does not own this Mac's internet traffic, and must not
+take a whole family from the VPN that does.
 
 ### 5.2 Custom Routing ✅ — rewriting what the server pushed
 

@@ -918,7 +918,7 @@ nonisolated struct VendorFieldPresentation: Sendable, Equatable {
 @Observable
 final class SignInSourceSettingsStore {
 
-    static let shared = SignInSourceSettingsStore()
+    static let shared = SignInSourceSettingsStore(vaultSecrets: .live)
 
     private static let log = Logger(subsystem: "com.bragi0.SimpleVPN", category: "sign-in-settings")
 
@@ -933,9 +933,11 @@ final class SignInSourceSettingsStore {
     /// "how we reach a vendor" (level 1) and the validation every level shares.
     let instanceStore: SourceInstanceStore
 
-    init(store: UserDefaults = .standard) {
+    /// `vaultSecrets` is nil unless the caller says otherwise, so only the app's own
+    /// store can reach the keychain; a test over a scratch domain cannot.
+    init(store: UserDefaults = .standard, vaultSecrets: SourceInstanceSecrets? = nil) {
         self.store = store
-        self.instanceStore = SourceInstanceStore(store: store)
+        self.instanceStore = SourceInstanceStore(store: store, secrets: vaultSecrets)
         // The single-valued settings become instance #1, once. Done HERE rather
         // than lazily in a getter: a getter that writes defaults and bumps a
         // revision mid-render is how a SwiftUI update loop starts.

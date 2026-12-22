@@ -49,6 +49,20 @@ struct ConfigurationKinshipTests {
         hosts.map { VPNEndpoint(host: $0, port: 443, proto: "udp") }
     }
 
+    /// The same file with Windows line endings is the same file, block contents and
+    /// all — and a different certificate in one is still a different certificate.
+    @Test func lineEndingsAreNotADifference() {
+        let lf = Self.ipvanish(server: "a.example.com", extra: "<ca>\nFIXTURE\nLINES\n</ca>")
+        let crlf = lf.replacingOccurrences(of: "\n", with: "\r\n")
+        #expect(ConfigurationKinship.normalised(crlf) == ConfigurationKinship.normalised(lf))
+        #expect(ConfigurationKinship.directives(in: crlf) == ConfigurationKinship.directives(in: lf))
+        #expect(ConfigurationKinship.directives(in: crlf)["cipher"] == ["AES-256-CBC"])
+        #expect(ConfigurationKinship.inlineBlocks(in: crlf) == ConfigurationKinship.inlineBlocks(in: lf))
+        #expect(ConfigurationKinship.inlineBlocks(in: crlf)["ca"] != nil)
+        #expect(ConfigurationKinship.inlineBlocks(in: crlf)
+                != ConfigurationKinship.inlineBlocks(in: crlf.replacingOccurrences(of: "LINES", with: "OTHER")))
+    }
+
     // MARK: - Category 1: the same VPN, elsewhere
 
     /// THE FEATURE. Two files from the same provider differing only in which server

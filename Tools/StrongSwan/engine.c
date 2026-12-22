@@ -343,6 +343,20 @@ static peer_cfg_t *configure_peer(const SVIKEConfig *c, bool responder, uint16_t
                             .fragmentation = FRAGMENTATION_YES,
                             .force_encap = true};
     ike_cfg_t *ic = ike_cfg_create(&ike);
+    if (ike.version == IKEV2) {
+        // CNSA 2.0 IPsec draft: hybrid ECDH + ML-KEM, with AES-256-GCM and SHA-384.
+        // Separate classical proposals let existing gateways negotiate in the same exchange.
+        proposal_t *hybrid = proposal_create_from_string(PROTO_IKE, "aes256gcm16-prfsha384-ecp384-ke1_mlkem1024");
+        if (!hybrid) {
+            ic->destroy(ic);
+            DESTROY_IF(user);
+            local->destroy(local);
+            remote->destroy(remote);
+            return NULL;
+        }
+        ic->add_proposal(ic, hybrid);
+        ic->add_proposal(ic, proposal_create_from_string(PROTO_IKE, "aes256gcm16-prfsha384-ecp384"));
+    }
     ic->add_proposal(ic, proposal_create_default_aead(PROTO_IKE));
     ic->add_proposal(ic, proposal_create_default(PROTO_IKE));
     peer_cfg_create_t rp = {.unique = UNIQUE_REPLACE,
@@ -389,6 +403,10 @@ static peer_cfg_t *configure_peer(const SVIKEConfig *c, bool responder, uint16_t
     child_cfg_create_t def = {.mode = l2tp_carrier ? MODE_TRANSPORT : MODE_TUNNEL,
                               .lifetime.time = {.life = 10800, .rekey = 10200, .jitter = 300}};
     child_cfg_t *child = child_cfg_create("simplevpn", &def);
+    if (ike.version == IKEV2) {
+        child->add_proposal(child, proposal_create_from_string(PROTO_ESP, "aes256gcm16-mlkem1024"));
+        child->add_proposal(child, proposal_create_from_string(PROTO_ESP, "aes256gcm16"));
+    }
     child->add_proposal(child, proposal_create_default_aead(PROTO_ESP));
     child->add_proposal(child, proposal_create_default(PROTO_ESP));
     if (l2tp_carrier) {

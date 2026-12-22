@@ -133,18 +133,12 @@ NS_SWIFT_SENDABLE
 - (void)disconnect;
 
 /// Pause the engine (transport closed, TLS session kept — resume needs no re-auth).
-/// The tun settings stay as-is; combine with reapplyTunSettingsIncludingRoutes:
-/// to control what happens to traffic while paused.
+/// The tun settings stay as they are, so traffic is held. The provider sets
+/// NetworkSettingsWriter's bypass first when a pause should let traffic out.
 - (void)pauseWithReason:(NSString *)reason;
 
 /// Resume a paused engine (reconnects the transport under the kept session).
 - (void)resume;
-
-/// Re-apply the captured tunnel network settings. includeRoutes=YES restores the
-/// normal captured routes/DNS; NO strips routes and DNS so traffic bypasses the
-/// tunnel over the physical interface (deliberate leak — the "bypass" pause mode).
-/// Returns NO if the settings could not be applied.
-- (BOOL)reapplyTunSettingsIncludingRoutes:(BOOL)includeRoutes;
 
 /// Default-gateway ownership (PolicyRouting.md Tier 2). owned=YES ⇒ this tunnel
 /// advertises the pushed default route (0.0.0.0/0 · ::/0) as usual — it is the
@@ -232,6 +226,11 @@ NS_SWIFT_SENDABLE
 /// (`Shared/LocalNetworkCarveOut.swift`) and carried in `startTunnel(options:)`,
 /// already gated by MDM policy — this bridge only hands back what it was given.
 @property (copy) NSArray<NSString *> *localNetworks;
+
+/// MDM's ForceKeepInsideVPN for this session. Set BEFORE connect. A blocked family the
+/// server gave an address but no default route is then sent to the server in full,
+/// instead of leaving the rest of it outside (see SVPApplyFamilyBlocks).
+@property BOOL keepInside;
 
 @end
 

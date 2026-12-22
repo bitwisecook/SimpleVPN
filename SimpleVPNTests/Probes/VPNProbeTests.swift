@@ -8,6 +8,7 @@
 //  tested here; the socket exchanges aren't.
 //
 
+import Foundation
 import Testing
 @testable import SimpleVPN
 
@@ -150,5 +151,72 @@ struct VPNProbeTests {
         #expect(VPNProbe.headerValue("server", in: head) == "FortiGate")
         #expect(VPNProbe.headerValue("set-cookie", in: head)?.hasPrefix("SVPNCOOKIE") == true)
         #expect(VPNProbe.headerValue("x-missing", in: head) == nil)
+    }
+}
+
+// MARK: - Endpoint discovery
+
+struct EndpointDiscoveryParsingTests {
+
+    @Test(arguments: [
+        ("vpn.example.com", "vpn.example.com", nil),
+        ("vpn.example.com:8443", "vpn.example.com", 8443),
+        ("https://vpn.example.com:10443/remote/login", "vpn.example.com", 10443),
+        ("https://vpn.example.com/a:b", "vpn.example.com", nil),
+        ("vpn.example.com:8443/path", "vpn.example.com", 8443),
+        ("vpn.example.com:8443?realm=x", "vpn.example.com", 8443),
+        ("  192.0.2.1:22\n", "192.0.2.1", 22),
+        ("[::1]:443", "::1", 443),
+        ("https://[2001:db8::1]:8443/", "2001:db8::1", 8443),
+        ("[2001:db8::1]", "2001:db8::1", nil),
+        ("2001:db8::1", "2001:db8::1", nil),
+        ("vpn.example.com:99999", "vpn.example.com", nil),
+        ("vpn.example.com:", "vpn.example.com", nil),
+    ] as [(String, String, Int?)])
+    func hostAndPortComeOutOfWhateverWasPasted(raw: String, host: String, port: Int?) {
+        #expect(EndpointDiscovery.normalizedHost(raw) == host)
+        #expect(EndpointDiscovery.portHint(from: raw) == port)
+    }
+
+    @Test func aPortHintAddsToTheUsualSSHPort() {
+        #expect(EndpointDiscovery.sshPorts(hint: nil) == [22])
+        #expect(EndpointDiscovery.sshPorts(hint: 22) == [22])
+        #expect(EndpointDiscovery.sshPorts(hint: 2222) == [2222, 22])
+    }
+
+    // MARK: IKE
+
+    private let spi = Data([1, 2, 3, 4, 5, 6, 7, 8])
+
+    /// An IKE_SA_INIT response holding one Notify payload.
+    private func notify(_ type: UInt16, data: [UInt8] = [], spi: Data? = nil, flags: UInt8 = 0x20) -> Data {
+        let payload: [UInt8] = [0, 0, 0, UInt8(8 + data.count), 0, 0, UInt8(type >> 8), UInt8(type & 0xff)] + data
+        var message = (spi ?? self.spi) + Data(count: 8)
+        message.append(contentsOf: [41, 0x20, 34, flags, 0, 0, 0, 0, 0, 0, 0, UInt8(28 + payload.count)])
+        return message + Data(payload)
+    }
+
+    @Test func aRefusalIsStillALiveGateway() throws {
+        #expect(EndpointDiscovery.parseIKEResponse(notify(14), initiatorSPI: spi) != nil)       // NO_PROPOSAL_CHOSEN
+        #expect(EndpointDiscovery.parseIKEResponse(notify(16390, data: [9, 9, 9, 9]), initiatorSPI: spi) != nil)   // COOKIE
+        let invalidKE = try #require(EndpointDiscovery.parseIKEResponse(notify(17, data: [0, 20]), initiatorSPI: spi))
+        #expect(invalidKE.dhGroup == "20", "the group the gateway asked for")
+    }
+
+    @Test func onlyAnAnswerToOurOwnRequestCounts() {
+        #expect(EndpointDiscovery.parseIKEResponse(notify(14, spi: Data(repeating: 9, count: 8)), initiatorSPI: spi) == nil)
+        #expect(EndpointDiscovery.parseIKEResponse(notify(14, flags: 0x08), initiatorSPI: spi) == nil)
+        // A UDP echo service sends our own request back.
+        let request = EndpointDiscovery.buildIKESAInit()
+        #expect(EndpointDiscovery.parseIKEResponse(request, initiatorSPI: Data(request.prefix(8))) == nil)
+        #expect(EndpointDiscovery.parseIKEResponse(Data(), initiatorSPI: spi) == nil)
+    }
+
+    @Test func port4500CarriesTheNonESPMarker() {
+        #expect(EndpointDiscovery.nonESPMarker == Data([0, 0, 0, 0]))
+        let marked = EndpointDiscovery.nonESPMarker + notify(14)
+        #expect(EndpointDiscovery.parseIKEResponse(marked, initiatorSPI: spi, nonESPMarked: true) != nil)
+        #expect(EndpointDiscovery.parseIKEResponse(marked, initiatorSPI: spi) == nil)
+        #expect(EndpointDiscovery.parseIKEResponse(notify(14), initiatorSPI: spi, nonESPMarked: true) == nil)
     }
 }

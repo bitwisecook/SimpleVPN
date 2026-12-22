@@ -81,6 +81,8 @@ char *TSStatus(void);
 
 /// Apply a subset of prefs live (exit node, accept-routes, accept-DNS,
 /// advertised routes) without a reconnect. Absent JSON fields are untouched.
+/// {"ok":true,"needsReconnect":true} means advertised routes were left out: this
+/// session started with none, so it does not forward for other machines.
 char *TSUpdatePrefs(const char *prefsJSON);
 
 /// Swift → engine packet submission. Raw IP packet, no PF header. Returns 1

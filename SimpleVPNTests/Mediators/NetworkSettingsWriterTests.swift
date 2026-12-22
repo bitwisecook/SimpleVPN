@@ -234,4 +234,114 @@ struct NetworkSettingsWriterTests {
         }
         #expect(writer.enrich(sample()).settingsRevision == 2)
     }
+
+    // MARK: Pause (bypass)
+
+    /// Run one writer operation, answer its install, and return what macOS was given
+    /// with the operation's result. `install` is nil when nothing reached macOS.
+    private func perform(_ events: inout AsyncStream<SettingsInstall>.Iterator, failing: Bool = false,
+                         _ body: (@escaping (Error?) -> Void) -> Void) async -> (install: SettingsInstall?, ok: Bool) {
+        let result = AsyncStream<Bool>.makeStream()
+        body { result.continuation.yield($0 == nil) }
+        let install = await events.next(isolation: #isolation)
+        install?.complete(failing ? NSError(domain: "test", code: 1) : nil)
+        var results = result.stream.makeAsyncIterator()
+        return (install, await results.next() ?? false)
+    }
+
+    private func splitTunnel() -> NEPacketTunnelNetworkSettings {
+        let result = settings()
+        result.ipv4Settings?.includedRoutes?.removeFirst()
+        result.dnsSettings?.matchDomains = ["corp.example"]
+        return result
+    }
+
+    /// The reported failure: bypassing a split tunnel with scoped DNS was refused as
+    /// "cannot route one of its DNS resolvers", after the engine had paused.
+    @Test func pausingASplitTunnelWithScopedDNSIsAcceptedAndRestored() async {
+        let installer = ControlledSettingsInstaller()
+        let writer = NetworkSettingsWriter(install: installer.install)
+        var events = installer.events.stream.makeAsyncIterator()
+        _ = await perform(&events) { writer.submit(splitTunnel(), completion: $0) }
+        _ = await perform(&events) { writer.applyDNS(.init(servers: ["10.0.0.53"], matchDomains: ["corp.example"]), completion: $0) }
+        _ = await perform(&events) { writer.applyRoutes(.init(prefixes: ["10.42.0.0/16"]), completion: $0) }
+
+        let paused = await perform(&events) { writer.setBypass(true, completion: $0) }
+        #expect(paused.ok)
+        #expect(paused.install?.routes == [])
+        #expect(paused.install?.dns == [])
+
+        let resumed = await perform(&events) { writer.setBypass(false, completion: $0) }
+        #expect(resumed.ok)
+        #expect(resumed.install?.routes == ["10.42.0.0", "10.0.0.53"])
+        #expect(resumed.install?.dns == ["10.0.0.53"])
+    }
+
+    @Test func nothingPutsARouteBackWhilePaused() async {
+        let installer = ControlledSettingsInstaller()
+        let writer = NetworkSettingsWriter(install: installer.install)
+        var events = installer.events.stream.makeAsyncIterator()
+        _ = await perform(&events) { writer.submit(settings(), completion: $0) }
+        _ = await perform(&events) { writer.setBypass(true, completion: $0) }
+        // The role is held while paused, so the app has nothing to heal every second.
+        #expect(writer.enrich(sample()).effectiveDefaultOwned == true)
+
+        for update in [await perform(&events) { writer.applyRoutes(.init(prefixes: ["10.42.0.0/16"]), completion: $0) },
+                       await perform(&events) { writer.applyDNS(.init(servers: ["10.42.0.53"]), completion: $0) },
+                       await perform(&events) { writer.submit(settings(), completion: $0) }] {
+            #expect(update.ok)
+            #expect(update.install?.routes == [])
+            #expect(update.install?.dns == [])
+        }
+        let resumed = await perform(&events) { writer.setBypass(false, completion: $0) }
+        #expect(resumed.install?.routes == ["0.0.0.0", "10.42.0.0"])
+        #expect(resumed.install?.dns == ["10.42.0.53"])
+    }
+
+    @Test func aRefusedPauseLeavesTheTunnelCarryingTraffic() async {
+        let installer = ControlledSettingsInstaller()
+        let writer = NetworkSettingsWriter(install: installer.install)
+        var events = installer.events.stream.makeAsyncIterator()
+        _ = await perform(&events) { writer.submit(settings(), completion: $0) }
+        #expect(await perform(&events, failing: true) { writer.setBypass(true, completion: $0) }.ok == false)
+        let next = await perform(&events) { writer.submit(settings(), completion: $0) }
+        #expect(next.install?.routes == ["0.0.0.0", "10.0.0.0"])
+        #expect(next.install?.dns == ["10.0.0.53"])
+    }
+
+    /// The engine resumes regardless, so its next tun build must close the bypass.
+    @Test func aFailedResumeIsRestoredByTheNextEngineUpdate() async {
+        let installer = ControlledSettingsInstaller()
+        let writer = NetworkSettingsWriter(install: installer.install)
+        var events = installer.events.stream.makeAsyncIterator()
+        _ = await perform(&events) { writer.submit(settings(), completion: $0) }
+        _ = await perform(&events) { writer.setBypass(true, completion: $0) }
+        #expect(await perform(&events, failing: true) { writer.setBypass(false, completion: $0) }.ok == false)
+        let rebuilt = await perform(&events) { writer.submit(settings(), completion: $0) }
+        #expect(rebuilt.install?.routes == ["0.0.0.0", "10.0.0.0"])
+        #expect(rebuilt.install?.dns == ["10.0.0.53"])
+    }
+
+    @Test func pausingBeforeThereAreSettingsIsRefused() async {
+        let writer = NetworkSettingsWriter(install: { _, done in done(nil) })
+        let refused = await withCheckedContinuation { continuation in
+            writer.setBypass(true) { continuation.resume(returning: $0 != nil) }
+        }
+        #expect(refused)
+    }
+
+    /// The provider asks for the settings before it pauses the engine, and refuses a
+    /// bypass under ForceKeepInsideVPN. The provider itself can't be loaded here.
+    @Test func theProviderBypassesBeforeItPauses() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let provider = try String(contentsOf: root.appendingPathComponent("PacketTunnel/PacketTunnelProvider.swift"), encoding: .utf8)
+        let start = try #require(provider.range(of: "case \"pause:bypass\":"))
+        let end = try #require(provider.range(of: "case \"resume\":", range: start.upperBound..<provider.endIndex))
+        let pause = provider[start.upperBound..<end.lowerBound]
+        let policy = try #require(pause.range(of: "guard !refused"))
+        let bypass = try #require(pause.range(of: "settingsWriter.setBypass(true)"))
+        let engine = try #require(pause.range(of: "b.pause("))
+        #expect(policy.lowerBound < bypass.lowerBound)
+        #expect(bypass.lowerBound < engine.lowerBound)
+    }
 }

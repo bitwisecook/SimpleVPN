@@ -211,6 +211,42 @@ nonisolated private let corpus: [Seeded] = [
     Seeded("the network-identity key, which IS an address",
            "netmemory: network fingerprint key=mac:a:e6:33:6c:f0:52",
            "a:e6:33:6c:f0:52"),
+
+    // --- IPv6, where `\b` is not a boundary ------------------------------
+    Seeded("IPv6 prefix in a routing table",
+           "2001:db8:abcd:1234::/64     link#14     UC    en0", "2001:db8:abcd:1234"),
+    Seeded("IPv6 private prefix", "fd12:3456:789a::/48  link#20 UCS utun4", "fd12:3456:789a"),
+    Seeded("IPv6 with a leading ::", "route ::ffff:c0a8:709/128 added", "ffff:c0a8:709"),
+    Seeded("IPv4-mapped IPv6", "peer ::ffff:198.51.100.7 refused", "198.51.100.7", "ffff"),
+    Seeded("IPv6 ending in ::", "network 2001:db8:abcd:: up", "2001:db8:abcd"),
+    Seeded("IPv6 followed by punctuation", "peer 2001:db8::1: timed out", "2001:db8::1"),
+    Seeded("IPv6 glued to a label", "node:2001:db8::1 is down", "2001:db8::1"),
+    Seeded("IPv6 with a port glued on", "to 2001:db8:1:2:3:4:5:6:22 failed", "2001:db8:1:2:3:4:5:6"),
+    Seeded("IPv6 cut short by a column", "2001:db8:abcd:1234:5678  link#14", "2001:db8:abcd:1234:5678"),
+
+    // --- Keys that are not the bare word ----------------------------------
+    Seeded("camel-case prefixed key", "proxyPassword=FixtureSecret1 rejected", "FixtureSecret1"),
+    Seeded("lower-case prefixed key", "userpassword = FixtureSecret1", "FixtureSecret1"),
+    Seeded("underscore prefixed key", "BRIDGE_PSK = abcFixture", "abcFixture"),
+    Seeded("numbered key", "WIFI_PASSWORD_2=FixtureSecret1", "FixtureSecret1"),
+    Seeded("camel-case PIN", "userPin: Fix12", "Fix12"),
+    Seeded("prefixed argument", "tool --proxy-password FixtureSecret1 go", "FixtureSecret1"),
+    Seeded("JSON value with an escaped quote",
+           #"{"password":"Fix\"tureTAIL","user":"x"}"#, "tureTAIL"),
+    Seeded("keychain-style value with an escaped quote",
+           #"password: "Fix\"tureTAIL" end"#, "tureTAIL"),
+    Seeded("JSON inside a JSON string",
+           #"body={\"password\":\"Fixture two\",\"n\":1}"#, "Fixture two", "two"),
+    Seeded("quoted value cut off", "password=\"Fixture tail", "tail"),
+    Seeded("Cookie header, not the first cookie", "Cookie: a=b; DSID=FixtureDSID", "FixtureDSID"),
+    Seeded("Set-Cookie header", "Set-Cookie: id=\"q\"; webvpn=FixtureDSID; Secure", "FixtureDSID"),
+    Seeded("Cookie header as JSON",
+           #"{"Cookie": "a=b; DSID=FixtureDSID", "n": 2}"#, "FixtureDSID"),
+
+    // --- Userinfo in a URL, in its awkward shapes --------------------------
+    Seeded("token as the whole userinfo", "clone https://FixtureToken@host.example.com/x", "FixtureToken"),
+    Seeded("URL password with a slash", "https://user:pa/ssFIX@host.example.com", "ssFIX"),
+    Seeded("URL password with an at sign", "https://user:p@ssFIX@host.example.com/x", "ssFIX"),
 ]
 
 // MARK: - The corpus, asserted
@@ -386,6 +422,68 @@ struct SecretScrubberSurvivalTests {
         let out = bundle.scrub("connecting to port 1197 udp4, engine 3.12, build 4821")
         #expect(out.contains("1197"))
         #expect(out.contains("3.12"))
+    }
+
+    /// Everything here has colons in it and none of it is an address.
+    @Test func timesAndScopedNamesSurvive() {
+        for line in ["12:34:56 up", "2026-12-22T10:11:12+01:00", "at 10:11:12.123",
+                     "std::string", "std::vector<a::b>", "Face::add() ::add ade::Bad::x",
+                     "default ::/0 via ::1", "fingerprint " + Array(repeating: "ab", count: 5).joined(separator: ":")] {
+            #expect(report.scrub(line) == line)
+        }
+    }
+
+    @Test func swiftSymbolsInCrashFramesSurviveAndHostsDoNot() {
+        let bundle = SecretScrubber(policy: .logBundle, salt: "fixed-test-salt")
+        for frame in ["closure #4 in ControlServer.start(dispatcher:path:) + 84",
+                      "Outer.Inner.value() + 12\nstart_wqthread + 8"] {
+            #expect(bundle.scrub(frame) == frame)
+        }
+        for line in ["vpn.example.com(port:) + 84", "Vpn.Example.com(198.51.100.7) + 84",
+                     "Vpn.Example.com() refused", "Vpn.Example.com + 84",
+                     "ControlServer.start(path:) vpn.example.com + 84"] {
+            #expect(!bundle.scrub(line).lowercased().contains("example.com"), "\(line)")
+        }
+    }
+
+    @Test func aHardwareAddressIsLabelledAsOne() {
+        #expect(report.scrub("at a0:99:9b:18:dc:93 on en0").contains("<mac:"))
+    }
+
+    /// The colon-free halves of an ordinary URL are not a sign-in.
+    @Test func portsAndPathsInURLsAreNotUserinfo() {
+        let bundle = SecretScrubber(policy: .logBundle, salt: "fixed-test-salt")
+        #expect(bundle.scrub("https://h.example.com:8443/u@v").hasSuffix(":8443/u@v"))
+        #expect(!bundle.scrub("https://h.example.com/a@b").contains("userinfo"))
+        #expect(!bundle.scrub("https://[2001:db8::1]:8443/a@b").contains("userinfo"))
+    }
+
+    @Test func wordsThatEndLikeASecretAreNotOne() {
+        for line in ["bypass=true", "compass: north", "spin=3", "bypass: on"] {
+            #expect(report.scrub(line) == line)
+        }
+    }
+
+    @Test func aCookieHeaderTakesItsOwnLineAndNoMore() {
+        #expect(report.scrub("Cookie: a=b; c=d\nnext line").hasSuffix("\nnext line"))
+    }
+
+    /// Hostile input: eight times the text may not cost anything like 64 times the
+    /// time. Relative, so a slow machine does not fail it.
+    @Test func theRulesStayLinearOnHostileInput() {
+        let bundle = SecretScrubber(policy: .logBundle, salt: "fixed-test-salt")
+        func seconds(_ text: String) -> Double {
+            (0..<3).map { _ in
+                let clock = ContinuousClock()
+                let took = clock.measure { _ = bundle.scrub(text) }
+                return Double(took.components.seconds) + Double(took.components.attoseconds) / 1e18
+            }.min() ?? 0
+        }
+        for unit in ["a:", "1:", "://a:b/", "password", "password=\"", "\\\"", "cookie "] {
+            let small = seconds(String(repeating: unit, count: 1000) + "g")
+            let large = seconds(String(repeating: unit, count: 8000) + "g")
+            #expect(large < max(small * 32, 0.05), "\(unit): \(small)s then \(large)s")
+        }
     }
 
     @Test func ourOwnBundleIdentifiersStayReadable() {

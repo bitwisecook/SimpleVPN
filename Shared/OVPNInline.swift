@@ -90,7 +90,7 @@ nonisolated enum OVPNInline {
         }
 
         if let content {
-            while lines.last?.isEmpty == true { lines.removeLast() }
+            while lines.last.map(norm)?.isEmpty == true { lines.removeLast() }
             lines.append("<\(tag)>")
             lines.append(content.trimmingCharacters(in: .whitespacesAndNewlines))
             lines.append("</\(tag)>")
@@ -153,7 +153,7 @@ nonisolated enum OVPNInline {
     /// The profile's key-direction (from "key-direction" or a tls-auth direction arg).
     static func keyDirection(in ovpn: String) -> String? {
         for line in ovpn.components(separatedBy: "\n") {
-            let parts = line.trimmingCharacters(in: .whitespaces)
+            let parts = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 .split(separator: " ", omittingEmptySubsequences: true)
             if parts.count >= 2, parts[0] == "key-direction" { return String(parts[1]) }
             if parts.count >= 3, parts[0] == "tls-auth" { return String(parts[2]) }

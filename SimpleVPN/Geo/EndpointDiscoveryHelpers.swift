@@ -186,6 +186,11 @@ nonisolated extension EndpointDiscovery {
         var vendor: String?
     }
 
+    /// On UDP 4500 IKE shares the port with ESP, and four zero bytes in front are
+    /// what mark a datagram as IKE (RFC 3948). Without them a gateway reads our
+    /// first bytes as an ESP packet's and drops it.
+    static let nonESPMarker = Data(count: 4)
+
     /// Build a minimal IKE_SA_INIT: SA (one proposal, a broad transform set),
     /// KE (Group 14, 256 fixed bytes), Nonce. Enough for a responder to answer
     /// with its chosen proposal; a group mismatch still returns INVALID_KE.
@@ -275,10 +280,22 @@ nonisolated extension EndpointDiscovery {
     }
 
     /// Walk the response payloads for the chosen SA transforms, vendor IDs and any
-    /// INVALID_KE notify. Returns nil if it isn't a plausible IKE response.
-    static func parseIKEResponse(_ data: Data) -> IKEParsed? {
-        let b = [UInt8](data)
-        guard b.count >= 28, b[17] == 0x20 else { return nil }   // version byte 2.0
+    /// INVALID_KE notify. Returns nil if it isn't an IKEv2 answer to OUR request.
+    ///
+    /// The header alone is the proof: an IKEv2 response to IKE_SA_INIT that echoes
+    /// our random 8-byte SPI can only come from a live responder. What it says —
+    /// including "no", NO_PROPOSAL_CHOSEN, or "prove your address first", COOKIE —
+    /// only decides how much detail there is to show.
+    static func parseIKEResponse(_ data: Data, initiatorSPI: Data,
+                                 nonESPMarked: Bool = false) -> IKEParsed? {
+        var b = [UInt8](data)
+        if nonESPMarked {
+            guard b.starts(with: nonESPMarker) else { return nil }
+            b.removeFirst(nonESPMarker.count)
+        }
+        guard b.count >= 28, b[17] == 0x20,                      // version byte 2.0
+              b[18] == 34, b[19] & 0x20 != 0,                    // IKE_SA_INIT, response flag
+              b.starts(with: initiatorSPI) else { return nil }
         var result = IKEParsed()
         var next = Int(b[16])                                    // first payload type
         var off = 28
@@ -292,13 +309,11 @@ nonisolated extension EndpointDiscovery {
             case 33: parseSA(body, into: &result)                // SA
             case 43: if let v = vendorName(body) { result.vendor = v }  // Vendor ID
             case 41:                                             // Notify
-                if body.count >= 8 {
-                    let notifyType = Int(body[6]) << 8 | Int(body[7])
-                    if notifyType == 17 {                        // INVALID_KE_PAYLOAD
-                        if body.count >= 10 {
-                            let g = Int(body[8]) << 8 | Int(body[9])
-                            result.dhGroup = "\(g)"
-                        }
+                // protocol(1), SPI size(1), type(2), SPI, data — RFC 7296 §3.10
+                if body.count >= 4, Int(body[2]) << 8 | Int(body[3]) == 17 {   // INVALID_KE_PAYLOAD
+                    let at = 4 + Int(body[1])
+                    if body.count >= at + 2 {
+                        result.dhGroup = "\(Int(body[at]) << 8 | Int(body[at + 1]))"
                     }
                 }
             default: break
@@ -306,8 +321,6 @@ nonisolated extension EndpointDiscovery {
             next = payloadNext
             off += plen
         }
-        // A response with any recognised crypto or a vendor id counts.
-        if result.encryption == nil && result.dhGroup == nil && result.vendor == nil { return nil }
         return result
     }
 

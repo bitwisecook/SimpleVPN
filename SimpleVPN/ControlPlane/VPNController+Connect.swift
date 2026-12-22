@@ -619,9 +619,12 @@ extension VPNController {
             let config = sshNetworkTunnelConfig(for: id)
             inputs.sshNetHasProblem = config.connectProblem != nil
             let secrets = sshNetworkTunnelSecrets(for: id)
-            inputs.sshNetHasCredential = config.needsPrivateKey
-                ? !secrets.privateKeyPEM.isEmpty && (!config.needsCertificate || !secrets.certificatePEM.isEmpty)
-                : !secrets.password.isEmpty
+            inputs.sshNetHasCredential = switch config.authMethod {
+            case .agent: true   // the agent holds the key; connecting is what asks it
+            case .password: !secrets.password.isEmpty
+            case .privateKey: !secrets.privateKeyPEM.isEmpty
+            case .certificate: !secrets.privateKeyPEM.isEmpty && !secrets.certificatePEM.isEmpty
+            }
             return inputs
         }
 
@@ -663,33 +666,53 @@ extension VPNController {
         await quickConnect(id: id) == .started
     }
 
+    /// How a VPN connects with nothing typed. The ONE answer: `quickConnect` follows
+    /// it and `canReconnectUnattended` judges it, so they cannot disagree about where
+    /// a kind keeps its sign-in.
+    private enum SavedSignIn {
+        /// Tailscale, Proxy Tunnel, WireGuard and SSH Network Tunnel read their own
+        /// stored settings and keys. `connectReadiness` says whether those are complete.
+        case engine(VPNKind)
+        case autologin
+        case manager(CredentialProvider)
+        case saved(KeychainCredentialStore.Credentials)
+        case needsInput
+    }
+
+    private func savedSignIn(for id: String) -> SavedSignIn {
+        if isTailscale(id) { return .engine(.tailscale) }
+        if isProxyTunnel(id) { return .engine(.proxyTunnel) }
+        if isWireGuard(id) { return .engine(.wireGuard) }
+        if isSSHNetworkTunnel(id) { return .engine(.sshNetworkTunnel) }
+        if isAutologin(id) { return .autologin }   // the certificate is the sign-in
+        if let provider = managerProvider(for: id) {
+            return authSatisfaction(for: id).connectsUnattended ? .manager(provider) : .needsInput
+        }
+        let auth = effectiveAuthConfig(for: id)
+        guard !typedSignInOnce.contains(id), credentialSource(for: id).kind == .manual,
+              !auth.protectWithBiometrics, !auth.requiresOTP,
+              let saved = savedCredentials(id: id), !saved.password.isEmpty else { return .needsInput }
+        return .saved(saved)
+    }
+
     /// A connection error has already been reported. Only a missing sign-in
     /// should open and focus the credential fields.
     func quickConnect(id: String) async -> QuickConnectOutcome {
         do {
-            if isTailscale(id) {
-                try await connectTailscale(id: id)
-            } else if isProxyTunnel(id) {
-                try await connectProxyTunnel(id: id)
-            } else if isWireGuard(id) {
-                try await connectWireGuard(id: id)
-            } else if isSSHNetworkTunnel(id) {
-                try await connectSSHNetworkTunnel(id: id)
-            } else if isAutologin(id) {
+            switch savedSignIn(for: id) {
+            case .engine(.tailscale): try await connectTailscale(id: id)
+            case .engine(.proxyTunnel): try await connectProxyTunnel(id: id)
+            case .engine(.wireGuard): try await connectWireGuard(id: id)
+            case .engine: try await connectSSHNetworkTunnel(id: id)
+            case .autologin:
                 try await connect(id: id, using: ManualCredentialProvider(username: "", password: "", otp: ""),
                                   request: .usernamePassword, remember: false)
-            } else {
-                let auth = effectiveAuthConfig(for: id)
-                if let provider = managerProvider(for: id) {
-                    guard authSatisfaction(for: id).connectsUnattended else { return .needsInput }
-                    try await connect(id: id, using: provider, request: auth.request, remember: false)
-                } else {
-                    guard !typedSignInOnce.contains(id), credentialSource(for: id).kind == .manual,
-                          !auth.protectWithBiometrics, !auth.requiresOTP,
-                          let saved = savedCredentials(id: id), !saved.password.isEmpty else { return .needsInput }
-                    let provider = ManualCredentialProvider(username: saved.username, password: saved.password, otp: "")
-                    try await connect(id: id, using: provider, request: .usernamePassword, remember: false)
-                }
+            case .manager(let provider):
+                try await connect(id: id, using: provider, request: effectiveAuthConfig(for: id).request, remember: false)
+            case .saved(let saved):
+                let provider = ManualCredentialProvider(username: saved.username, password: saved.password, otp: "")
+                try await connect(id: id, using: provider, request: .usernamePassword, remember: false)
+            case .needsInput: return .needsInput
             }
             return .started
         } catch {
@@ -967,28 +990,27 @@ extension VPNController {
     /// Whether `reconnect` can bring the profile back without user interaction —
     /// used to avoid dropping a live tunnel we couldn't restore.
     func canReconnectUnattended(id: String) -> Bool {   // was private — internal for the ExtensionDoctor
-        // Once a Tailscale node is registered its key is on disk, so a
-        // reconnect never needs the user. A WireGuard tunnel's keys live in
-        // the keychain — same answer.
-        if isTailscale(id) { return true }
-        if isWireGuard(id) { return true }
-        if isAutologin(id) { return true }   // the certificate is the sign-in
-        let auth = effectiveAuthConfig(for: id)
-        if auth.protectWithBiometrics { return false }
-        if managerProvider(for: id) != nil {
-            // 1Password owns an interactive approval / Touch ID prompt.  Its
-            // credentials are available to an explicit Connect click, never to
-            // a repair, resume, or launch-time reconnect.  Otherwise reopening
-            // SimpleVPN can make 1Password ask before the person has decided to
-            // connect anything.
+        switch savedSignIn(for: id) {
+        case .engine: return connectReadiness(for: id) == .ready
+        case .autologin: return true
+        case .manager:
+            let auth = effectiveAuthConfig(for: id)
+            // Touch ID, and 1Password's own approval prompt, belong to an explicit
+            // Connect click, never to a repair, resume, or launch-time reconnect.
+            // Otherwise reopening SimpleVPN can make 1Password ask before the person
+            // has decided to connect anything.
+            if auth.protectWithBiometrics { return false }
             if credentialSource(for: id).kind == .onePassword { return false }
-            // KeePassXC can serve an OTP itself; Apple Passwords can't.
             return !auth.requiresOTP || credentialSource(for: id).kind.suppliesOTP
+        case .saved: return true
+        case .needsInput:
+            // `reconnect` first reuses what was typed for the live session. A
+            // one-time code can't be reused, and a manager source keeps its own.
+            let auth = effectiveAuthConfig(for: id)
+            guard !auth.protectWithBiometrics, !auth.requiresOTP, managerProvider(for: id) == nil,
+                  let typed = transientCreds[id] else { return false }
+            return !typed.password.isEmpty
         }
-        if auth.requiresOTP { return false }   // a one-time code can't be reused
-        if let c = transientCreds[id], !c.password.isEmpty { return true }
-        if let saved = savedCredentials(id: id), !saved.password.isEmpty { return true }
-        return false
     }
 
     /// Stop every active tunnel and wait (bounded) for teardown, so the

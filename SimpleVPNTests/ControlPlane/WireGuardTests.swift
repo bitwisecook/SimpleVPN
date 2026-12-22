@@ -595,10 +595,77 @@ struct WireGuardNetworkSettingsTests {
         #expect(c.allowLocalNetworkAccess == false)
     }
 
+    // MARK: Repeated lines and search domains (wg-quick syntax)
+
+    @Test func repeatedLinesAccumulate() {
+        let c = WireGuardConfig.parse("""
+        [Interface]
+        Address = 10.0.0.2/32
+        Address = fd00::2/128
+        DNS = 10.0.0.53
+        DNS = fd00::53, corp.example
+        [Peer]
+        PublicKey = ONE
+        AllowedIPs = 0.0.0.0/0
+        AllowedIPs = ::/0
+        AllowedIPs = 10.9.0.0/16
+        [Peer]
+        PublicKey = TWO
+        AllowedIPs = 10.44.0.0/16
+        AllowedIPs = 10.45.0.0/16
+        """, name: "Lab")
+        #expect(c.addresses == ["10.0.0.2/32", "fd00::2/128"])
+        #expect(c.dns == ["10.0.0.53", "fd00::53"])
+        #expect(c.searchDomains == ["corp.example"])
+        #expect(c.allowedIPs == ["0.0.0.0/0", "::/0", "10.9.0.0/16"])
+        // A second peer keeps its own lines and adds nothing to the first.
+        #expect(c.rawExtraPeers == ["[Peer]", "PublicKey = TWO", "AllowedIPs = 10.44.0.0/16", "AllowedIPs = 10.45.0.0/16"])
+    }
+
+    @Test func theFirstAllowedIPsLineReplacesTheBuiltInFullTunnel() {
+        let split = WireGuardConfig.parse("[Interface]\n[Peer]\nAllowedIPs = 10.1.0.0/16\nAllowedIPs = 10.2.0.0/16", name: "x")
+        #expect(split.allowedIPs == ["10.1.0.0/16", "10.2.0.0/16"])
+        #expect(!split.isFullTunnel)
+        #expect(WireGuardConfig.parse("[Interface]\n[Peer]\nPublicKey = K", name: "x").isFullTunnel)
+    }
+
+    @Test func dnsEntriesThatAreNeitherAddressNorDomainStayVisible() {
+        let c = WireGuardConfig.parse("[Interface]\r\nDNS = 10.0.0.53/32, 10.0.0.999, corp.example\r\n", name: "x")
+        #expect(c.dns == ["10.0.0.53/32", "10.0.0.999"])
+        #expect(c.searchDomains == ["corp.example"])
+    }
+
+    @Test func searchDomainsRoundTripThroughAnExportedConf() {
+        var c = fullTunnelConfig()
+        c.dns = ["10.0.0.53"]
+        c.searchDomains = ["corp.example", "example.com"]
+        #expect(c.serialize().contains("DNS = 10.0.0.53, corp.example, example.com\n"))
+        let back = WireGuardConfig.parse(c.serialize(), name: "Lab")
+        #expect(back.dns == c.dns)
+        #expect(back.searchDomains == c.searchDomains)
+    }
+
+    @Test func anImportedSearchListWinsAndAnAbsentOneChangesNothing() {
+        var stored = fullTunnelConfig()
+        stored.searchDomains = ["old.example"]
+        let named = WireGuardConfig.parse("[Interface]\nDNS = 10.0.0.53, new.example", name: "x")
+        #expect(stored.applyingImport(named, name: nil).searchDomains == ["new.example"])
+        let silent = WireGuardConfig.parse("[Interface]\nDNS = 10.0.0.53", name: "x")
+        #expect(stored.applyingImport(silent, name: nil).searchDomains == ["old.example"])
+    }
+
+    /// Profiles imported before the two were separated still store them together.
+    @Test func aStoredDomainAmongTheResolversIsNotInstalledAsAServer() throws {
+        var c = fullTunnelConfig()
+        c.dns = ["10.0.0.53", "corp.example"]
+        let s = try #require(WireGuardNetworkSettings.settings(for: c, resolvedEndpoint: "192.0.2.1:51820"))
+        #expect(s.dnsSettings?.servers == ["10.0.0.53"])
+        #expect(s.dnsSettings?.searchDomains == ["corp.example"])
+    }
+
     @Test func reImportingAConfKeepsTheSettingsTheFormatCannotCarry() {
-        // A `.conf` has no key for a search list or a local-network carve-out, so a
-        // file can never be an instruction to change them — taking the imported
-        // default would turn the carve-out off and throw the search list away.
+        // A `.conf` has no key for a local-network carve-out, so a file can never be an
+        // instruction to turn it off; the search list travels on the DNS line.
         var stored = fullTunnelConfig()
         stored.searchDomains = ["corp.example"]
         stored.allowLocalNetworkAccess = true

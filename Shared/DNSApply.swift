@@ -78,8 +78,8 @@ nonisolated struct DNSApplyRequest: Codable, Sendable, Equatable {
 /// Search-domain normalisation and validation, in ONE place.
 ///
 /// It lives here, beside the only other type that maps to `NEDNSSettings`, because
-/// three config formats now carry a search list — WireGuard, the Proxy Tunnel and the
-/// SSH Network Tunnel, none of whose file formats has a field for one — and a domain
+/// three saved configurations carry a search list — WireGuard (from the `DNS =` line
+/// of its file, or typed), the Proxy Tunnel and the SSH Network Tunnel — and a domain
 /// spelled three slightly different ways is a lookup that works on one kind and not
 /// the next. The pushed kinds (OpenVPN, OpenConnect, Tailscale) learn theirs from the
 /// server and never come through here.

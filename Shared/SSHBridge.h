@@ -36,10 +36,20 @@
 //
 
 #import <Foundation/Foundation.h>
+#include <poll.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Where a channel started by `beginDirectTCPIPToHost:port:error:` has got to.
+typedef NS_ENUM(NSInteger, SSHChannelOpenState) {
+    SSHChannelOpenStateOpening = 0,   ///< asked for; the server hasn't answered yet
+    SSHChannelOpenStateOpen = 1,      ///< confirmed, and usable
+    SSHChannelOpenStateFailed = 2,    ///< refused, or closed by us
+};
+
 @interface SSHChannel : NSObject
+/// Progress of the open. Settled by `waitForActivityWithTimeoutMs:`.
+@property (readonly) SSHChannelOpenState openState;
 /// Read up to len bytes; returns count, 0 on would-block (EAGAIN), negative on a
 /// hard error, and 0 with isEOF set at clean end. Non-blocking once in data mode.
 - (NSInteger)read:(void *)buffer maxLength:(NSInteger)len;
@@ -59,6 +69,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// written — including a would-block, which is not fatal: call it again.
 - (BOOL)sendEOF;
 /// MUST be called on the session's serial queue (frees libssh channel state).
+/// On a channel that is still opening this gives up on it: the session keeps the
+/// channel until the server answers, and closes it then if the answer was yes.
+/// Freeing it straight away would leave a confirmed channel, and the connection
+/// behind it, open at the server with nobody here who knows its number.
 - (void)close;
 @end
 
@@ -132,6 +146,11 @@ typedef NS_ENUM(NSInteger, SSHHostKeyStatus) {
 /// wire-blob length in bytes — reported by the probe so a fingerprint has context.
 @property (nullable, readonly) NSString *hostKeyType;
 @property (readonly) NSInteger hostKeyLength;
+/// RSA modulus bit length, or zero for other or unavailable keys.
+@property (readonly) NSInteger hostKeyRSABits;
+/// The parser behind it: modulus bits of an RFC 4253 "ssh-rsa" public key blob, or
+/// zero for any other key and for anything truncated.
++ (NSInteger)rsaBitsInKeyBlob:(NSData *)blob;
 
 /// What the handshake actually agreed on: keys "kex", "hostkey", "cipher",
 /// "mac" (absent for AEAD ciphers, where the cipher authenticates itself).
@@ -272,6 +291,19 @@ typedef NS_ENUM(NSInteger, SSHHostKeyStatus) {
 /// progress returns at once, releasing the queue.
 - (int)waitForActivityWithTimeoutMs:(int)ms;
 
+/// The same wait, also ending when one of the caller's own descriptors is ready.
+/// `watched` is an ordinary poll set (a negative fd is ignored) and its `revents`
+/// are filled in on return. A reader loop that watches its flows here owns them
+/// outright: no thread per flow, and nobody else to close a descriptor under it.
+///
+/// Never waits when packets have been parsed since the previous call returned.
+/// Any libssh call can parse a packet for ANY channel, so one that arrived while
+/// the caller was sweeping may belong to a channel it had already passed; the
+/// socket is then empty and a plain wait would sit on the data for the ceiling.
+- (int)waitForActivityWithTimeoutMs:(int)ms
+                           watching:(nullable struct pollfd *)watched
+                              count:(NSUInteger)count;
+
 /// Interrupt a `waitForActivityWithTimeoutMs:` in progress so the session queue
 /// becomes free. Thread-safe and callable from ANY thread (it is a one-byte write
 /// to a pipe the poll set watches) — unlike every other method here. Cheap enough
@@ -279,12 +311,26 @@ typedef NS_ENUM(NSInteger, SSHHostKeyStatus) {
 - (void)wakeActivityWait;
 
 /// Send a session keepalive ("keepalive@openssh.com", reply requested) — the
-/// in-process equivalent of `ssh -o ServerAliveInterval`. MUST be called on the
-/// session's serial queue like every other call here. NO when there is no
-/// session or the request couldn't be written.
+/// in-process equivalent of `ssh -o ServerAliveInterval`. Call it once per interval,
+/// on the session's serial queue like every other call here.
+///
+/// NO means the session is dead: there isn't one, or the server has sent NOTHING —
+/// not a reply, not data, not a window update — across three intervals in a row
+/// (OpenSSH's default ServerAliveCountMax). Any packet at all resets the count.
 - (BOOL)sendKeepalive;
 
+/// Ask for a direct-tcpip channel WITHOUT waiting for the server's answer, which
+/// for an address that never answers can be tens of seconds away. Watch the
+/// channel's `openState` after each `waitForActivityWithTimeoutMs:`. There is no
+/// deadline here: to give up, `close` it. nil only when the request couldn't be sent
+/// or was refused on the spot.
+- (nullable SSHChannel *)beginDirectTCPIPToHost:(NSString *)host port:(int)port
+                                          error:(NSError * _Nullable * _Nullable)error;
+
 /// Open a direct-tcpip channel to host:port through the server (SOCKS / -L).
+/// BLOCKS the session, and every other channel on it, until the server answers or
+/// the session's timeout expires. A session carrying unrelated flows must use
+/// `beginDirectTCPIPToHost:port:error:` instead.
 - (nullable SSHChannel *)openDirectTCPIPToHost:(NSString *)host port:(int)port
                                          error:(NSError * _Nullable * _Nullable)error;
 

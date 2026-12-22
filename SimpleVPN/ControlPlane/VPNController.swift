@@ -62,6 +62,11 @@ final class VPNController {
     /// row (and, consequently, any of its sign-in UI).
     @ObservationIgnored var locallyRemovedProfileIDs: Set<String> = []
 
+    #if DEBUG
+    /// Test seam: a test host has no NetworkExtension preferences to load from.
+    func setProfilesForTesting(_ list: [Profile]) { profiles = list }
+    #endif
+
     /// Apply the visible half of a deletion before NetworkExtension's preference
     /// removal returns.  Kept beside `profiles` because its setter is private:
     /// CRUD code can request the transition without gaining general write access.
@@ -459,6 +464,10 @@ final class VPNController {
         return completed
     }
 
+    /// Whether this launch has checked for destinations left behind by a VPN that
+    /// was removed outside the app, or by a version that did not clean up.
+    @ObservationIgnored private var checkedRoutedIncludes = false
+
     @discardableResult
     func loadAll() async -> Bool {
         loadRevision += 1
@@ -601,6 +610,11 @@ final class VPNController {
                     guard revision == loadRevision else { return false }
                     await restoreSSHAgentSigning(profile.id)
                 }
+            }
+            guard revision == loadRevision else { return false }
+            if Self.permitsLiveCredentialBrokers, !checkedRoutedIncludes || !removed.isEmpty {
+                checkedRoutedIncludes = true
+                await syncIncludes(reconnecting: false)
             }
             guard revision == loadRevision else { return false }
             Self.log.log("loadAll: \(self.profiles.count) profile(s)")

@@ -170,6 +170,10 @@ NS_SWIFT_SENDABLE
 /// target side) become included routes, so the OS hands them to this tunnel.
 - (void)setIncludedDestinations:(NSArray<NSDictionary<NSString *, id> *> *)dests;
 
+/// MDM's ForceKeepInsideVPN for this session. Set BEFORE connect. The gateway's
+/// split-exclude list is then ignored: nothing it sends can take traffic out.
+@property BOOL keepInside;
+
 /// Apply (or clear) the arbitrated system proxy on this tunnel's network settings
 /// (Proxy mediator applier — Docs/StateMediators.md), mirroring OpenVPN3Bridge. The
 /// mediator computes ONE proxy decision and the provider sends it here for the OWNER

@@ -20,16 +20,25 @@
 //
 //  THREADING. libssh sessions are single-threaded, so `sshQueue` (serial) is the
 //  ONLY thing that touches one, with exactly one documented exception:
-//  `wakeActivityWait`. Per-flow socketpair reads run on `pumpQueue` (concurrent)
-//  and re-enter `sshQueue` synchronously to write — which is where the
-//  backpressure comes from, and also why the reader loop's poll must be
-//  interruptible: a `sync` write must never wait behind a 200 ms poll. That is
-//  what the wake pipe in SSHBridge is for.
+//  `wakeActivityWait`. The same queue owns every flow outright — its channel, its
+//  socketpair descriptor, its buffers — so a descriptor has one reader, one writer
+//  and one closer, and its number cannot be recycled under anybody. There is no
+//  thread per flow: a parked read each runs GCD's pool out at about ninety flows,
+//  and every flow after that is accepted and then never sends.
 //
-//  NO POLLING. The reader loop blocks in `ssh_event_dopoll` on the session's own
-//  socket. Idle costs nothing; a packet is processed when it lands. The 200 ms
-//  ceiling is a liveness backstop, not a poll interval.
+//  NO POLLING, AND NOTHING THAT BLOCKS. The reader loop waits in ONE poll() on the
+//  session's socket, every flow's descriptor and the wake pipe. Idle costs nothing.
+//  Everything else on the queue is non-blocking, because whatever blocks there
+//  blocks every flow: a channel is ASKED for and its answer collected by a later
+//  turn of the loop (`settleDials`), so a dial to an address that never answers
+//  delays nobody. Only a dial has to wake the loop. The 200 ms ceiling is a
+//  liveness backstop, not a poll interval.
 //
+//  BACKPRESSURE is what the loop chooses to watch. A flow whose channel window is
+//  full is not read (the guest's socket fills, and the netstack stops it); a flow
+//  whose guest is not reading has its channel left unread (the SSH window closes).
+//
+
 //  ISOLATION. This target is `nonisolated` by default, which is what this file
 //  needs: the dial callback arrives on a Go goroutine and must not hop to another
 //  executor to answer. The retroactive `@unchecked Sendable` conformances for
@@ -71,8 +80,9 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
     /// A flow's whole budget for getting a channel open, INCLUDING its wait behind
     /// other work on the session queue. Deliberately under the Go engine's own
     /// 30 s dial timeout so the reset the guest sees is ours, attributed to the
-    /// SSH server, rather than the netstack's anonymous one.
-    private static let dialBudget: DispatchTimeInterval = .seconds(15)
+    /// SSH server, rather than the netstack's anonymous one. A connection given less
+    /// than this to connect gives its flows no longer.
+    private static let dialBudgetSeconds = 15.0
 
     /// The reader loop's idle ceiling. Not a poll interval — the wake pipe returns
     /// the poll the instant anything needs the queue — just a backstop so a
@@ -84,9 +94,12 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
     /// not to pay the queue hop per kilobyte.
     private static let chunkSize = 16 * 1024
 
+    /// Chunks one flow may move, each way, before the loop turns to the next.
+    private static let chunksPerTurn = 8
+
     /// Socketpair buffer, each direction, each end. Generous because it IS the
     /// window between the guest's TCP and the SSH channel: too small and a fast
-    /// download stalls on queue hops rather than on bandwidth.
+    /// download stalls on turns of the loop rather than on bandwidth.
     private static let socketBufferBytes: Int32 = 256 * 1024
 
     /// Reconnect backoff, then jittered ±20% and repeated indefinitely at the cap.
@@ -109,22 +122,25 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
     private weak var provider: NEPacketTunnelProvider?
     private weak var delegate: (any SSHNetworkTunnelEngineDelegate)?
 
-    /// Every libssh call. Serial, and the only toucher of `session`.
+    /// Every libssh call, and every flow. Serial, and the only toucher of `session`.
     private let sshQueue = DispatchQueue(label: "com.bragi0.SimpleVPN.sshnet.session")
-    /// Per-flow socketpair reads. Concurrent: one blocking read per live flow.
-    private let pumpQueue = DispatchQueue(label: "com.bragi0.SimpleVPN.sshnet.pumps",
-                                          attributes: .concurrent)
 
     private let lock = NSLock()
     private var start: SSHNetworkTunnelStartConfig?
     private var signingBroker: SSHAgentSigningBroker?
     private var session: SSHSession?          // touched ONLY on sshQueue
+    /// The same session, for `wakeActivityWait` alone: the one call allowed off
+    /// sshQueue still needs a reference that isn't being replaced as it is read.
+    private var wakeTarget: SSHSession?       // guarded by `lock`
     private var sessionUp = false             // guarded by `lock`
     private var stopping = false              // guarded by `lock`
     private var pumpRunning = false           // guarded by `lock`
     private var reconnectCount = 0            // guarded by `lock`
-    private var lastKeepalive = Date.distantPast
-    private var flows: [ObjectIdentifier: Flow] = [:]   // guarded by `lock`
+    /// On sshQueue. Not wall-clock time, which can be set backwards.
+    private var lastKeepalive = ContinuousClock.now
+    /// Changed only on sshQueue; `lock` lets `status()` count them.
+    private var flows: [ObjectIdentifier: Flow] = [:]
+    private var opening: [PendingDial] = []   // on sshQueue
     private var refusedFlows: Int64 = 0       // guarded by `lock`
     private var openedFlows: Int64 = 0        // guarded by `lock`
     private var lastSessionError = ""         // guarded by `lock`
@@ -160,7 +176,7 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
     // MARK: - One live flow
 
     /// One netstack flow: our end of the socketpair, and the SSH channel it is
-    /// spliced to. `id` keys the table; the channel is only ever used on sshQueue.
+    /// spliced to. Every member belongs to sshQueue.
     private final class Flow: @unchecked Sendable {
         let id: ObjectIdentifier
         let channel: SSHChannel
@@ -168,15 +184,16 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
         let fd: Int32
         let target: String
         /// Bytes the channel produced that the socketpair would not take yet. The
-        /// reader loop stops reading this channel until it drains, which is the
-        /// server→guest direction's backpressure.
-        var pending = Data()
-        /// The guest has finished sending and the channel's EOF still has to go out
-        /// (the first attempt would have blocked). Retried by the reader sweep.
-        /// Touched only on sshQueue, like `pending`.
+        /// channel is not read again until they drain, which is the server→guest
+        /// direction's backpressure.
+        var toGuest = Data()
+        /// Bytes the guest sent that the channel's window would not take yet. The
+        /// guest is not read again until they drain: the same, the other way.
+        var toServer = Data()
+        /// The guest will send no more (or the server will accept no more).
+        var guestFinished = false
+        /// The channel's EOF still has to go out, after `toServer`.
         var needsEOF = false
-        private let closed = NSLock()
-        private var isClosed = false
 
         init(channel: SSHChannel, fd: Int32, target: String) {
             self.channel = channel
@@ -185,13 +202,54 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
             self.id = ObjectIdentifier(channel)
         }
 
-        /// Close our socketpair end exactly once. The CHANNEL is closed separately,
-        /// on sshQueue — never from here, which can run on a pump thread.
-        func closeSocket() {
-            closed.lock(); defer { closed.unlock() }
-            guard !isClosed else { return }
-            isClosed = true
-            close(fd)
+        /// What this flow is waiting for on its descriptor. Nothing at all is a
+        /// real answer, and must be given as fd -1: poll() reports a hang-up whether
+        /// or not it was asked for, and nobody would be consuming it.
+        var interest: pollfd {
+            var events: Int32 = 0
+            if !guestFinished, toServer.isEmpty { events |= POLLIN }
+            if !toGuest.isEmpty { events |= POLLOUT }
+            return pollfd(fd: events == 0 ? -1 : fd, events: Int16(events), revents: 0)
+        }
+    }
+
+    /// A flow the server hasn't agreed to yet. The Go goroutine that asked waits on
+    /// it; everything else happens on sshQueue.
+    private final class PendingDial: @unchecked Sendable {
+        let host: String
+        let port: Int32
+        let deadline: DispatchTime
+        var channel: SSHChannel?   // on sshQueue
+        var target: String { "\(host):\(port)" }
+
+        private let lock = NSLock()
+        private let ready = DispatchSemaphore(value: 0)
+        private var answer: Int32?
+
+        init(host: String, port: Int32, deadline: DispatchTime) {
+            self.host = host
+            self.port = port
+            self.deadline = deadline
+        }
+
+        /// Hand back a descriptor or a refusal. FALSE when the dial already has its
+        /// answer, which leaves a descriptor in `value` still the caller's to close.
+        @discardableResult
+        func finish(_ value: Int32) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard answer == nil else { return false }
+            answer = value
+            ready.signal()
+            return true
+        }
+
+        /// The answer. sshQueue enforces the deadline; the extra second here is only
+        /// for a queue that has stopped turning altogether.
+        func wait() -> Int32 {
+            if ready.wait(timeout: deadline + .seconds(1)) == .timedOut {
+                finish(FlowRefusal.timedOut.rawValue)
+            }
+            return lock.withLock { answer ?? FlowRefusal.timedOut.rawValue }
         }
     }
 
@@ -285,6 +343,10 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
         }
         lock.withLock { signingBroker }?.stop()
         Self.callbacks.remove(context)
+        // Before the netstack, whose own shutdown should not find goroutines still
+        // waiting on dials that can no longer succeed.
+        sshQueue.async { [self] in refuseDials(.noSession) }
+        wakeSession()
         if current != 0 { _ = Self.takeString(PXStopInstance(current)) }
         teardownSession(reason: "stopping")
         sshQueue.async { [self] in
@@ -379,32 +441,38 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
         // Non-blocking from here: a channel read must never block the shared queue.
         s.enterDataMode()
         session = s
-        lastKeepalive = Date()
+        lock.withLock { wakeTarget = s }
+        lastKeepalive = .now
         Self.log.log("sshnet session up to \(host, privacy: .public):\(port)")
         return nil
     }
 
     /// Close the session and every flow riding it. Safe on any queue.
     private func teardownSession(reason: String) {
-        lock.lock()
-        sessionUp = false
-        let live = flows
-        flows.removeAll()
-        lock.unlock()
-
-        // Every flow's socketpair closes FIRST, so Go's copy loops see EOF and the
-        // guest's connections RESET rather than hanging. A hung flow is worse than
-        // a reset one: the app never learns anything.
-        for (_, flow) in live { flow.closeSocket() }
-
-        session?.wakeActivityWait()
-        sshQueue.async { [weak self] in
-            guard let self else { return }
-            for (_, flow) in live { flow.channel.close() }
-            self.session?.disconnect()
-            self.session = nil
+        lock.withLock { sessionUp = false }
+        // `self` strongly: these descriptors have no other owner, so this must run
+        // even if the engine is being let go.
+        sshQueue.async { [self] in
+            refuseDials(.sessionDown)
+            // Every flow's socketpair closes FIRST, so Go's copy loops see EOF and
+            // the guest's connections RESET rather than hanging. A hung flow is
+            // worse than a reset one: the app never learns anything.
+            let live = lock.withLock { let all = Array(flows.values); flows.removeAll(); return all }
+            for flow in live { close(flow.fd) }
+            for flow in live { flow.channel.close() }
+            lock.withLock { wakeTarget = nil }
+            session?.disconnect()
+            session = nil
+            Self.log.log("sshnet session torn down (\(reason, privacy: .public)), \(live.count) flow(s) reset")
         }
-        Self.log.log("sshnet session torn down (\(reason, privacy: .public)), \(live.count) flow(s) reset")
+        wakeSession()
+    }
+
+    /// Make the reader loop's wait return, so work just queued on sshQueue runs now.
+    /// Call it AFTER queueing: woken first, the loop can requeue itself ahead of that
+    /// work and go back to waiting with the wake already spent.
+    private func wakeSession() {
+        lock.withLock { wakeTarget }?.wakeActivityWait()
     }
 
     // MARK: - The reader loop (event driven, never polled)
@@ -435,41 +503,45 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
             return
         }
 
-        drainChannels()
-        sendKeepaliveIfDue(s)
+        settleDials()
+        let unfinished = serviceFlows()
+        guard sendKeepaliveIfDue(s) else { return }
 
-        let rc = s.waitForActivity(withTimeoutMs: Self.pollCeilingMs)
+        let watched = lock.withLock { Array(flows.values) }
+        var interests = watched.map(\.interest)
+        let rc = s.waitForActivity(withTimeoutMs: unfinished ? 0 : Self.pollCeilingMs,
+                                   watching: &interests, count: UInt(interests.count))
         if rc < 0 {
             handleSessionLoss(reason: "the connection to the SSH server was lost")
             return
         }
+        // A writable descriptor needs nothing here: the next turn flushes to it.
+        for (flow, interest) in zip(watched, interests)
+        where interest.fd >= 0 && interest.events & Int16(POLLIN) != 0
+            && interest.revents & ~Int16(POLLOUT) != 0 {
+            readGuest(flow)
+        }
         sshQueue.async { [weak self] in self?.readerStep() }
     }
 
-    /// Read every open channel and hand the bytes to its socketpair. MUST run on
-    /// sshQueue.
-    private func drainChannels() {
-        lock.lock(); let live = Array(flows.values); lock.unlock()
-        guard !live.isEmpty else { return }
+    /// Move what every open flow can move without waiting. MUST run on sshQueue.
+    /// Returns true when a flow used up its turn with more still to come, so the loop
+    /// must come straight back: those bytes are inside libssh, not on the socket.
+    private func serviceFlows() -> Bool {
+        let live = lock.withLock { Array(flows.values) }
+        guard !live.isEmpty else { return false }
 
+        var unfinished = false
         var buf = [UInt8](repeating: 0, count: Self.chunkSize)
         for flow in live {
+            sendToServer(flow)
             // A flow with bytes the socketpair wouldn't take is NOT read further:
             // that is the server→guest backpressure, and reading more would only
             // grow an unbounded buffer inside this process.
-            if !flow.pending.isEmpty {
-                if !flush(flow) { continue }
-                if !flow.pending.isEmpty { continue }
-            }
-            if flow.channel.isClosed() {
-                finish(flow, reason: "channel closed")
-                continue
-            }
-            // A half-close whose EOF wouldn't fit earlier: retry it here rather than
-            // leaving the server waiting for a request end that never arrives.
-            if flow.needsEOF, flow.channel.sendEOF() { flow.needsEOF = false }
-            var readAnything = false
+            if !flush(flow) || !flow.toGuest.isEmpty { continue }
+            var chunks = 0
             while true {
+                if chunks == Self.chunksPerTurn { unfinished = true; break }
                 let n = buf.withUnsafeMutableBytes { raw -> Int in
                     guard let base = raw.baseAddress else { return -1 }
                     return flow.channel.read(base, maxLength: Self.chunkSize)
@@ -478,41 +550,78 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
                     finish(flow, reason: "channel read failed")
                     break
                 }
-                if n == 0 {
-                    // Nothing buffered right now. EOF is the same return with
-                    // isEOF set — that is the server closing its half.
-                    if flow.channel.isEOF(), !readAnything {
-                        finish(flow, reason: "server closed the connection")
-                    }
-                    break
-                }
-                readAnything = true
-                flow.pending.append(contentsOf: buf[0..<n])
-                if !flush(flow) { break }
-                if !flow.pending.isEmpty { break }   // socketpair full; stop for now
-                if n < Self.chunkSize { break }      // drained
+                chunks += 1
+                flow.toGuest.append(contentsOf: buf[0..<n])
+                if !flush(flow) || !flow.toGuest.isEmpty { break }   // gone, or full
+                if n == Self.chunkSize { continue }
+                // Drained. EOF is only reported once everything before it is read,
+                // so this is the server closing its half.
+                if flow.channel.isEOF() { finish(flow, reason: "server closed the connection") }
+                break
             }
         }
+        return unfinished
+    }
+
+    /// The guest→server direction for one flow that has something to say. MUST run on
+    /// sshQueue.
+    private func readGuest(_ flow: Flow) {
+        var buf = [UInt8](repeating: 0, count: Self.chunkSize)
+        for _ in 0..<Self.chunksPerTurn where !flow.guestFinished && flow.toServer.isEmpty {
+            let n = recv(flow.fd, &buf, buf.count, 0)
+            if n < 0, errno == EINTR { continue }
+            if n < 0, errno == EAGAIN || errno == EWOULDBLOCK { return }
+            if n <= 0 {
+                // HALF-CLOSE, NOT CLOSE. `sendEOF` says "this direction is done" and
+                // leaves the other one readable, so the loop can still deliver a
+                // response — including one the server only STARTS writing once it sees
+                // the request end (every request/response protocol that ends its
+                // request with a FIN). The flow is retired when the SERVER's EOF
+                // arrives, or as soon as a write shows Go has closed its end.
+                flow.guestFinished = true
+                flow.needsEOF = true
+            } else {
+                flow.toServer.append(contentsOf: buf[0..<n])
+            }
+            sendToServer(flow)
+        }
+    }
+
+    /// Hand the channel what the guest sent, and then the guest's EOF.
+    private func sendToServer(_ flow: Flow) {
+        while !flow.toServer.isEmpty {
+            let chunk = min(flow.toServer.count, Self.chunkSize)
+            let n = flow.toServer.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return flow.channel.write(base, length: chunk)
+            }
+            if n == 0 { return }         // window full; the server will reopen it
+            if n < 0 {
+                // The server takes no more, but what it already sent still belongs
+                // to the guest: stop this direction and let the other run out.
+                flow.toServer.removeAll()
+                flow.guestFinished = true
+                return
+            }
+            flow.toServer.removeFirst(n)
+        }
+        if flow.needsEOF, flow.channel.sendEOF() { flow.needsEOF = false }
     }
 
     /// Push a flow's pending bytes into its socketpair without blocking. Returns
     /// false when the flow is finished (peer gone).
-    ///
-    /// MSG_DONTWAIT rather than O_NONBLOCK on the descriptor: the per-flow pump
-    /// does a BLOCKING read on the same fd from another thread, and flipping the
-    /// descriptor's flag would turn that into a spin.
     private func flush(_ flow: Flow) -> Bool {
-        while !flow.pending.isEmpty {
-            let sent = flow.pending.withUnsafeBytes { raw -> Int in
+        while !flow.toGuest.isEmpty {
+            let sent = flow.toGuest.withUnsafeBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
-                return Darwin.send(flow.fd, base, raw.count, MSG_DONTWAIT)
+                return Darwin.send(flow.fd, base, raw.count, 0)
             }
             if sent > 0 {
-                flow.pending.removeFirst(sent)
+                flow.toGuest.removeFirst(sent)
                 continue
             }
             if sent < 0, errno == EAGAIN || errno == EWOULDBLOCK {
-                return true   // buffer full; keep the remainder and try next sweep
+                return true   // buffer full; keep the remainder and poll for room
             }
             // EPIPE/ECONNRESET: Go closed its end (the guest went away).
             finish(flow, reason: "the app closed the connection")
@@ -527,21 +636,21 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
         let known = flows.removeValue(forKey: flow.id) != nil
         lock.unlock()
         guard known else { return }
-        flow.closeSocket()
+        close(flow.fd)
         flow.channel.close()
         Self.log.debug("sshnet flow \(flow.target, privacy: .public) ended: \(reason, privacy: .public)")
     }
 
-    private func sendKeepaliveIfDue(_ s: SSHSession) {
-        lock.lock()
-        let interval = start?.keepaliveSeconds ?? 0
-        let due = interval > 0 && Date().timeIntervalSince(lastKeepalive) >= Double(interval)
-        if due { lastKeepalive = Date() }
-        lock.unlock()
-        guard due else { return }
-        if !s.sendKeepalive() {
-            handleSessionLoss(reason: "the SSH server stopped answering keepalives")
-        }
+    /// False when the server has stopped answering and the session has been given up.
+    /// The bridge decides that (see `sendKeepalive`): any packet from the server
+    /// counts as life, so a busy session is never judged on one slow reply.
+    private func sendKeepaliveIfDue(_ s: SSHSession) -> Bool {
+        let interval = lock.withLock { start?.keepaliveSeconds ?? 0 }
+        guard interval > 0, lastKeepalive.duration(to: .now) >= .seconds(interval) else { return true }
+        lastKeepalive = .now
+        if s.sendKeepalive() { return true }
+        handleSessionLoss(reason: "the SSH server stopped answering keepalives")
+        return false
     }
 
     // MARK: - Reconnect
@@ -618,149 +727,108 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
     /// report. A queue here would turn a 30 s outage into 30 s of apparently-hung
     /// applications, and would then dump a thundering herd at the server.
     fileprivate func dialFlow(host: String, port: Int32) -> Int32 {
-        lock.lock()
-        let stop = stopping
-        let up = sessionUp
-        let haveConfig = start != nil
-        lock.unlock()
-        if stop || !haveConfig { return FlowRefusal.noSession.rawValue }
+        let (config, up) = lock.withLock { (stopping ? nil : start, sessionUp) }
+        guard let config else { return FlowRefusal.noSession.rawValue }
         if !up {
-            lock.lock(); refusedFlows += 1; lock.unlock()
+            lock.withLock { refusedFlows += 1 }
             return FlowRefusal.sessionDown.rawValue
         }
+        let budget = min(Self.dialBudgetSeconds, Double(max(1, config.connectTimeoutSeconds)))
+        let dial = PendingDial(host: host, port: port, deadline: .now() + budget)
+        sshQueue.async { [weak self] in
+            if let self { begin(dial) } else { dial.finish(FlowRefusal.noSession.rawValue) }
+        }
+        wakeSession()
 
+        // Go adopts the descriptor by DUPPING it and closing this number — so we must
+        // not touch it again from here (see flowdial.go's adoption note).
+        let answer = dial.wait()
+        if answer < 0 { lock.withLock { refusedFlows += 1 } }
+        return answer
+    }
+
+    /// Ask the server for a dial's channel. MUST run on sshQueue.
+    private func begin(_ dial: PendingDial) {
+        guard lock.withLock({ sessionUp && !stopping }), let session else {
+            dial.finish(FlowRefusal.sessionDown.rawValue)
+            return
+        }
+        // Already out of time, having waited behind other work: the server need
+        // never hear of it.
+        guard DispatchTime.now() < dial.deadline else {
+            dial.finish(FlowRefusal.timedOut.rawValue)
+            return
+        }
+        guard let channel = try? session.beginDirectTCPIP(toHost: dial.host, port: dial.port) else {
+            refuse(dial)
+            return
+        }
+        dial.channel = channel
+        opening.append(dial)
+    }
+
+    /// Collect the server's answers, and give up on dials it has not answered in
+    /// time. MUST run on sshQueue.
+    private func settleDials() {
+        guard !opening.isEmpty else { return }
+        let now = DispatchTime.now()
+        opening.removeAll { dial in
+            guard let channel = dial.channel else { return true }
+            switch channel.openState {
+            case .open:
+                connect(dial, channel)
+            case .opening:
+                guard now >= dial.deadline else { return false }
+                // LATE COMPLETION: the server may still say yes. The bridge keeps an
+                // unanswered channel and closes it if that happens; otherwise every
+                // timeout could leave a connection open AT THE SERVER.
+                channel.close()
+                dial.finish(FlowRefusal.timedOut.rawValue)
+                Self.log.error("sshnet dial to \(dial.target, privacy: .public) timed out")
+            default:
+                channel.close()
+                refuse(dial)
+            }
+            return true
+        }
+    }
+
+    private func refuse(_ dial: PendingDial) {
+        lock.withLock { lastSessionError = "the SSH server refused a forward to \(dial.target)" }
+        dial.finish(FlowRefusal.serverRefused.rawValue)
+    }
+
+    /// Answer every outstanding dial at once: the session is going away, and will
+    /// free the channels itself. MUST run on sshQueue.
+    private func refuseDials(_ refusal: FlowRefusal) {
+        for dial in opening {
+            dial.channel?.close()
+            dial.finish(refusal.rawValue)
+        }
+        opening.removeAll()
+    }
+
+    /// The server agreed: make the flow and give Go its end.
+    private func connect(_ dial: PendingDial, _ channel: SSHChannel) {
         var pair: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
             Self.log.error("sshnet socketpair failed: \(String(cString: strerror(errno)), privacy: .public)")
-            return FlowRefusal.generic.rawValue
+            channel.close()
+            dial.finish(FlowRefusal.generic.rawValue)
+            return
         }
-        let ours = pair[0], theirs = pair[1]
-        Self.configure(socket: ours)
-        Self.configure(socket: theirs)
-
-        let target = "\(host):\(port)"
-        let outcome = DialOutcome()
-        let ready = DispatchSemaphore(value: 0)
-
-        // Ask for the channel on the session queue. Woken first so the reader
-        // loop's poll returns and this work does not wait behind it.
-        session?.wakeActivityWait()
-        sshQueue.async { [weak self] in
-            guard let self, let s = self.session else {
-                _ = outcome.finish(channel: nil, refusal: .noSession)
-                ready.signal()
-                return
-            }
-            let channel = try? s.openDirectTCPIP(toHost: host, port: port)
-            if let channel {
-                // LATE COMPLETION: the dial may already have timed out and told Go
-                // -5. If so this channel has no owner, and leaving it open would
-                // leak a socket AT THE SERVER on every timeout. Close it here.
-                if !outcome.finish(channel: channel, refusal: nil) {
-                    channel.close()
-                    Self.log.log("sshnet late channel to \(target, privacy: .public) closed (dial had timed out)")
-                }
-            } else {
-                self.lock.lock()
-                self.lastSessionError = "the SSH server refused a forward to \(target)"
-                self.lock.unlock()
-                _ = outcome.finish(channel: nil, refusal: .serverRefused)
-            }
-            ready.signal()
+        Self.configure(socket: pair[0])
+        Self.configure(socket: pair[1])
+        // OUR end only; Go sets its own. On the descriptor and not per call, because
+        // Darwin ignores MSG_DONTWAIT when SENDING: with it, one guest that stopped
+        // reading its download blocked the send, and with it every flow there is.
+        _ = fcntl(pair[0], F_SETFL, O_NONBLOCK)
+        let flow = Flow(channel: channel, fd: pair[0], target: dial.target)
+        lock.withLock { flows[flow.id] = flow; openedFlows += 1 }
+        if !dial.finish(pair[1]) {
+            close(pair[1])
+            finish(flow, reason: "the dial had already given up")
         }
-
-        if ready.wait(timeout: .now() + Self.dialBudget) == .timedOut {
-            // Mark it abandoned BEFORE returning, so a channel that arrives later
-            // is closed by the block above rather than orphaned.
-            outcome.abandon()
-            close(ours); close(theirs)
-            lock.lock(); refusedFlows += 1; lock.unlock()
-            Self.log.error("sshnet dial to \(target, privacy: .public) timed out")
-            return FlowRefusal.timedOut.rawValue
-        }
-
-        guard let channel = outcome.channel else {
-            close(ours); close(theirs)
-            lock.lock(); refusedFlows += 1; lock.unlock()
-            return (outcome.refusal ?? .generic).rawValue
-        }
-
-        let flow = Flow(channel: channel, fd: ours, target: target)
-        lock.lock(); flows[flow.id] = flow; openedFlows += 1; lock.unlock()
-        startPump(for: flow)
-        // Go adopts `theirs` by DUPPING it and closing this number — so we must not
-        // touch it again from here (see flowdial.go's adoption note).
-        return theirs
-    }
-
-    /// The guest→server direction for one flow: a blocking read on our socketpair
-    /// end, then a chunked write onto the SSH channel through the session queue.
-    /// The `sync` hop IS the backpressure — a guest that outruns the session
-    /// simply stops being read.
-    private func startPump(for flow: Flow) {
-        pumpQueue.async { [weak self] in
-            guard let self else { return }
-            var buf = [UInt8](repeating: 0, count: Self.chunkSize)
-            while true {
-                let n = buf.withUnsafeMutableBytes { raw -> Int in
-                    guard let base = raw.baseAddress else { return -1 }
-                    return recv(flow.fd, base, raw.count, 0)
-                }
-                if n == 0 { break }                       // Go closed its end
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    break
-                }
-                if !self.writeAll(flow: flow, bytes: buf, count: n) { break }
-            }
-            // HALF-CLOSE, NOT CLOSE. `sendEOF` says "this direction is done" and
-            // leaves the other one readable, so the reader loop can still deliver a
-            // response — including one the server only STARTS writing once it sees
-            // the request end (every request/response protocol that ends its request
-            // with a FIN). Retiring the flow here, which is what this code used to
-            // do, truncated exactly those flows: the comment said half-close and the
-            // call said close. The flow is retired by the reader sweep when the
-            // SERVER's EOF arrives, or immediately if Go has closed its end (the
-            // socketpair write then fails and `flush` finishes the flow).
-            self.session?.wakeActivityWait()
-            self.sshQueue.async { [weak self] in
-                guard let self else { return }
-                self.lock.lock(); let stillLive = self.flows[flow.id] != nil; self.lock.unlock()
-                guard stillLive else { return }
-                if !flow.channel.sendEOF() { flow.needsEOF = true }
-            }
-        }
-    }
-
-    /// Write one buffer to the channel, a chunk per queue hop. Returns false when
-    /// the flow is dead.
-    private func writeAll(flow: Flow, bytes: [UInt8], count: Int) -> Bool {
-        var offset = 0
-        while offset < count {
-            let chunk = min(Self.chunkSize, count - offset)
-            session?.wakeActivityWait()
-            let written = sshQueue.sync { () -> Int in
-                self.lock.lock(); let live = self.flows[flow.id] != nil && self.sessionUp; self.lock.unlock()
-                guard live, !flow.channel.isClosed() else { return -1 }
-                return bytes.withUnsafeBytes { raw -> Int in
-                    guard let base = raw.baseAddress else { return -1 }
-                    return flow.channel.write(base + offset, length: chunk)
-                }
-            }
-            if written < 0 { return false }
-            if written == 0 {
-                // The session's outgoing buffer is full. Wait for WRITABILITY on
-                // the real socket — event driven, not a sleep — and retry.
-                let rc = sshQueue.sync { () -> Int32 in
-                    guard let s = self.session else { return -1 }
-                    return s.waitForActivity(withTimeoutMs: Self.pollCeilingMs)
-                }
-                if rc < 0 { return false }
-                continue
-            }
-            offset += written
-        }
-        return true
     }
 
     /// Socket options for both ends of a flow's socketpair.
@@ -772,33 +840,6 @@ final class SSHNetworkTunnelEngine: @unchecked Sendable {
         // raise SIGPIPE and kill the whole extension.
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-    }
-
-    /// The result of one dial attempt, with the abandonment flag that makes the
-    /// late-completion rule enforceable rather than aspirational.
-    private final class DialOutcome: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _channel: SSHChannel?
-        private var _refusal: FlowRefusal?
-        private var abandoned = false
-
-        var channel: SSHChannel? { lock.lock(); defer { lock.unlock() }; return _channel }
-        var refusal: FlowRefusal? { lock.lock(); defer { lock.unlock() }; return _refusal }
-
-        /// Record the outcome. Returns FALSE when the dial was already abandoned,
-        /// which is the caller's instruction to close what it just opened.
-        func finish(channel: SSHChannel?, refusal: FlowRefusal?) -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            if abandoned { return false }
-            _channel = channel
-            _refusal = refusal
-            return true
-        }
-
-        func abandon() {
-            lock.lock(); defer { lock.unlock() }
-            abandoned = true
-        }
     }
 
     // MARK: - Status

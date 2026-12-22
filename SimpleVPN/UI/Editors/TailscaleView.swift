@@ -479,6 +479,8 @@ struct TailscaleView: View {
                 if vpn.profiles.first(where: { $0.id == saved_profileID })?.status == .connected {
                     // Same symmetry the start payload keeps (TailscaleStartConfig):
                     // no exit machine ⇒ no exit node id and no LAN carve-out.
+                    // Sharing a first network can't start live: the engine applies
+                    // the rest and `prefsError` says to reconnect.
                     let patch = TailscalePrefsPatch(
                         acceptRoutes: saved_draft.acceptRoutes, acceptDNS: saved_draft.acceptDNS,
                         useExitNode: saved_draft.useExitNode,

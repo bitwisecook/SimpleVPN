@@ -209,18 +209,29 @@ download. About independently reported 0.6 (460), and macOS registered the exact
 capture remains a separate live acceptance check; these smoke tests do not
 enable that proxy or establish live query forwarding.
 
-Hosted releases remain unavailable until a runner provides SDK 27.2 or later;
-the local distribution script remains the working release path.
+The hosted runner used then did not provide SDK 27.2. The workflows now run on
+the `xcode-27` image.
+
+### How releases are published today
+
+Releases 0.9 to 0.13 were built, notarized and signed for Sparkle on a local
+Mac with `Tools/build-release-dmg.sh`, then published with `gh release create`.
+Pushing the tag also starts `release.yml`. Cancel that run once the GitHub
+release exists: it would build a second DMG and then fail to create a release
+that is already there.
 
 ### Pipeline risks
 
-- **Runner SDK availability.** The `engines` and `release` jobs both run on
-  `runs-on: macos-26` and hard-fail with an explicit message if
-  `xcodebuild -showsdks` lacks a macOS 26 SDK. Whether GitHub's hosted image
-  actually ships one could not be confirmed until the workflow is actually
-  run — GitHub-hosted images have historically lagged new Xcode releases. If
-  this check fails, the fallback is a self-hosted runner on a Mac that
-  already has the right Xcode.
+- **Runner availability.** The `engines` and `release` jobs run on GitHub's
+  `xcode-27` image and select Xcode 27.3. GitHub has sometimes failed to assign
+  that runner ("The job was not acquired by Runner of type hosted"), with no
+  steps run and no log. Rerun the workflow, or release locally.
+- **Homebrew version pins.** `BREW_PINS` in
+  `Tools/build-openvpn3-xcframework.sh` stops a cold engine build when Homebrew
+  has moved to a newer asio, fmt or xxhash. Bump the pin and rebuild.
+- **Metal Toolchain.** Xcode does not include it. After installing or updating
+  Xcode, run `xcodebuild -downloadComponent MetalToolchain`, or the globe
+  shaders will not compile.
 - **The `OPENSSL_PIN` drift guard.** All three engine scripts require the same
   OpenSSL version. On a cache miss, CI runs
   `Tools/ci/install-pinned-openssl.sh`, which delegates to

@@ -275,7 +275,7 @@ struct EditVPNView: View {
                 dnsTab
                     .tag(SettingsTab.dns)
                     .tabItem { Label("DNS", systemImage: "network") }
-                CertificatesTab(ovpn: $ovpn, evaluation: evaluation)
+                CertificatesTab(ovpn: $ovpn, evaluation: evaluation, profileID: profileID)
                     .disabled(ManagedPolicy.lockConfiguration)
                     .tag(SettingsTab.certificates)
                     .tabItem { Label("Certificates", systemImage: "checkmark.seal") }
@@ -447,7 +447,8 @@ struct EditVPNView: View {
         OpenVPNOptionsForm(draft: $draft,
                            proxyPassword: $proxyPassword,
                            privateKeyPassword: $privateKeyPassword,
-                           evaluation: evaluation)
+                           evaluation: evaluation,
+                           ovpn: ovpn)
             .disabled(ManagedPolicy.lockConfiguration)
     }
 

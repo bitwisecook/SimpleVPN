@@ -879,7 +879,11 @@ struct ManageVPNsView: View {
                 }
                 var config = SubprocessTunnelConfig()
                 config.kind = .ssh
-                SSHConfigImport.apply(host, to: &config)
+                let applied = SSHConfigImport.apply(host, to: &config)
+                if !applied.limitations.isEmpty {
+                    ToastCenter.shared.post("Check \(draft.name)\u{2019}s jump host: \(applied.limitations.joined(separator: ", ")).",
+                                            symbol: "exclamationmark.triangle", tint: .orange, seconds: 12)
+                }
                 config.name = draft.name
                 tunnels.save(config)
                 selection = Self.tunnelTag + config.id

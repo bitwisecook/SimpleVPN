@@ -16,6 +16,7 @@
 
 #import "OpenConnectBridge.h"
 #import "VirtualDatagramPort.h"
+#import "SVPTunnelSettings.h"
 #include <fcntl.h>
 #import <os/log.h>
 #include <string>
@@ -101,6 +102,8 @@ static int oc_member_resolve(void *priv, const char *node, const char *service, 
     BOOL _capHaveV6Default;
     NSArray<NEIPv4Route *> *_capV4Split;              // gateway split-include routes
     NSArray<NEIPv6Route *> *_capV6Split;
+    NSArray<NSString *> *_capSplitExcludes;           // raw, from the gateway
+    NSArray<NSString *> *_capSplitDNS;                // raw, from the gateway
     NSArray<NSString *> *_capDNS;
     NSArray<NSString *> *_capSearchDomains;
     int _capMTU;
@@ -472,6 +475,18 @@ static int oc_member_resolve(void *priv, const char *node, const char *service, 
             [self fail:@"The gateway supplied an invalid split route."]; return;
         }
     }
+    // Kept as sent. SVPGatewayExcludedRoutes and SVPGatewayMatchDomains decide what
+    // is honoured; an entry they cannot use stays in the tunnel, so it is not fatal.
+    NSMutableArray<NSString *> *excludes = [NSMutableArray array];
+    for (struct oc_split_include *se = ip->split_excludes; se; se = se->next) {
+        NSString *entry = se->route ? [NSString stringWithUTF8String:se->route] : nil;
+        if (entry) [excludes addObject:entry];
+    }
+    NSMutableArray<NSString *> *splitDNS = [NSMutableArray array];
+    for (struct oc_split_include *sd = ip->split_dns; sd; sd = sd->next) {
+        NSString *entry = sd->route ? [NSString stringWithUTF8String:sd->route] : nil;
+        if (entry) [splitDNS addObject:entry];
+    }
     // F5 explicitly represents UseDefaultGateway with a /0 mask. For
     // split-tunnel policies, an empty per-family list grants no routes in
     // that family. Some protocols omit split lists altogether for full VPNs.
@@ -524,6 +539,8 @@ static int oc_member_resolve(void *priv, const char *node, const char *service, 
         _capHaveV6Default = assigned6 != nil && v6Default;
         _capV4Split = [v4Split copy];
         _capV6Split = [v6Split copy];
+        _capSplitExcludes = [excludes copy];
+        _capSplitDNS = [splitDNS copy];
         _capDNS = [dns copy];
         NSArray<NSString *> *domains = ip->domain ? [@(ip->domain) componentsSeparatedByCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet] : @[];
@@ -721,6 +738,19 @@ static void oc_splitDests(NSArray<NSDictionary<NSString *, id> *> *dests,
     NEPacketTunnelNetworkSettings *settings =
         [[NEPacketTunnelNetworkSettings alloc] initWithTunnelRemoteAddress:(_capRemote ?: @"127.0.0.1")];
 
+    // Destinations kept out of the tunnel: the gateway's own list, then this VPN's
+    // diverts. Both are empty under ForceKeepInsideVPN.
+    NSMutableArray<NEIPv4Route *> *v4Excluded = [NSMutableArray array];
+    NSMutableArray<NEIPv6Route *> *v6Excluded = [NSMutableArray array];
+    NSArray *gatewayExcluded = SVPRoutesSparingResolvers(
+        SVPGatewayExcludedRoutes(_capSplitExcludes ?: @[], self.keepInside), _capDNS ?: @[]);
+    for (id route in gatewayExcluded) {
+        if ([route isKindOfClass:NEIPv4Route.class]) [v4Excluded addObject:route];
+        else [v6Excluded addObject:route];
+    }
+    if (_extraV4Excluded) [v4Excluded addObjectsFromArray:_extraV4Excluded];
+    if (_extraV6Excluded) [v6Excluded addObjectsFromArray:_extraV6Excluded];
+
     if (_capV4Addrs.count) {
         NEIPv4Settings *v4 = [[NEIPv4Settings alloc] initWithAddresses:_capV4Addrs subnetMasks:_capV4Masks];
         NSMutableArray<NEIPv4Route *> *inc = [(_capV4Split ?: @[]) mutableCopy];
@@ -728,7 +758,7 @@ static void oc_splitDests(NSArray<NSDictionary<NSString *, id> *> *dests,
         // Destinations other VPNs route into this one, and this VPN's own diverts.
         if (_extraV4Included.count) [inc addObjectsFromArray:_extraV4Included];
         v4.includedRoutes = inc;
-        if (_extraV4Excluded.count) v4.excludedRoutes = _extraV4Excluded;
+        if (v4Excluded.count) v4.excludedRoutes = v4Excluded;
         settings.IPv4Settings = v4;
     }
     if (_capHaveV6 && _capV6Addr) {
@@ -738,7 +768,7 @@ static void oc_splitDests(NSArray<NSDictionary<NSString *, id> *> *dests,
         if (_capHaveV6Default && !_suppressDefault) [inc addObject:[NEIPv6Route defaultRoute]];
         if (_extraV6Included.count) [inc addObjectsFromArray:_extraV6Included];
         v6.includedRoutes = inc;
-        if (_extraV6Excluded.count) v6.excludedRoutes = _extraV6Excluded;
+        if (v6Excluded.count) v6.excludedRoutes = v6Excluded;
         settings.IPv6Settings = v6;
     }
     // DNS: the app-arbitrated override (DNS mediator applier) is the sole writer when
@@ -749,14 +779,15 @@ static void oc_splitDests(NSArray<NSDictionary<NSString *, id> *> *dests,
         NEDNSSettings *d = [[NEDNSSettings alloc] initWithServers:_capDNS];
         if (_capSearchDomains.count) d.searchDomains = _capSearchDomains;
         BOOL ownsDefault = (_capHaveV4Default || _capHaveV6Default) && !_suppressDefault;
+        NSArray<NSString *> *scoped = SVPGatewayMatchDomains(_capSplitDNS ?: @[], _capSearchDomains ?: @[]);
         if (ownsDefault) {
             d.matchDomains = @[@""];              // owner: route ALL DNS through the tunnel
             settings.DNSSettings = d;
-        } else if (_capSearchDomains.count) {
-            // Demoted / split: scope the tunnel's resolvers to its own search
-            // domains only. With none there is nothing safe to scope to, so the
-            // tunnel DNS is left off entirely.
-            d.matchDomains = _capSearchDomains;
+        } else if (scoped.count) {
+            // Demoted / split: scope the tunnel's resolvers to the gateway's
+            // split-DNS list and search domains. With none there is nothing safe to
+            // scope to, so the tunnel DNS is left off entirely.
+            d.matchDomains = scoped;
             settings.DNSSettings = d;
         }
     }

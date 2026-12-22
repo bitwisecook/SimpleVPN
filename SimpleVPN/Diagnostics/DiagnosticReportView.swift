@@ -69,6 +69,7 @@ final class DiagnosticReportModel {
         answers = DiagnosticReportAnswers()
         included = []
         payload = nil
+        payloadAnswers = DiagnosticReportAnswers()
         previewEdited = false
         answerLimitHit = false
         lastOutcome = nil
@@ -103,6 +104,7 @@ final class DiagnosticReportModel {
                 built.sections = DiagnosticReportAssembler.rebuildWhatHappened(request, answers: self.answers, in: built)
             }
             self.payload = built
+            self.payloadAnswers = self.answers
             self.included = DiagnosticReportPayload.defaultSelection(for: built.sections)
             self.previewEdited = false
             self.renderPreview()
@@ -119,12 +121,32 @@ final class DiagnosticReportModel {
     /// something nobody had touched.
     @ObservationIgnored private var lastRendered = ""
 
+    /// The answers as they appear in `lastRendered`, or nil when that section is
+    /// switched off. Set in the same step as the preview, so the link can never be
+    /// ahead of, or different from, the text on screen.
+    private var renderedAnswers: DiagnosticReportSubmission.SharedAnswers?
+    /// The answers `payload`'s own section was last built from.
+    @ObservationIgnored private var payloadAnswers = DiagnosticReportAnswers()
+
     /// Re-render from the switches. Only called where losing edits is either
     /// impossible or has been agreed to.
     func renderPreview() {
         let text = payload?.markdown(including: included) ?? ""
         lastRendered = text
         previewText = text
+        renderedAnswers = payload.flatMap { payload in
+            included.contains(.whatHappened) && payload.section(.whatHappened) != nil
+                ? .init(payloadAnswers, scrubber: payload.scrubber) : nil
+        }
+    }
+
+    /// Bring the preview up to date NOW if a keystroke's re-render is still waiting.
+    /// Every button that shares the text calls this first.
+    private func finishPendingRender() {
+        guard renderDebounce != nil else { return }
+        renderDebounce?.cancel()
+        renderDebounce = nil
+        if !previewEdited, previewText == lastRendered { renderPreview() }
     }
 
     /// The user changed an answer. Patch the one section that depends on it
@@ -141,6 +163,7 @@ final class DiagnosticReportModel {
             request, answers: answers, in: payload)
         payload.sections = rebuilt
         self.payload = payload
+        payloadAnswers = answers
         guard !previewEdited else { return }
         scheduleRender()
     }
@@ -153,6 +176,7 @@ final class DiagnosticReportModel {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled, let self, !self.previewEdited else { return }
             self.renderPreview()
+            self.renderDebounce = nil
         }
     }
 
@@ -204,13 +228,18 @@ final class DiagnosticReportModel {
 
     // MARK: Sharing
 
+    /// Once the text has been edited by hand the prefilled description goes: what the
+    /// user took out of the report must not travel in the link instead.
     var plan: DiagnosticReportSubmission.Plan {
-        DiagnosticReportSubmission.prepare(request, answers: answers, fullReport: previewText)
+        let edited = previewEdited || previewText != lastRendered
+        return DiagnosticReportSubmission.prepare(
+            request, answers: edited ? nil : renderedAnswers, fullReport: previewText)
     }
 
     /// Copy the report, then open the prefilled issue form. Two steps, in that
     /// order, so the clipboard is ready before the browser is.
     func openIssue(_ open: (URL) -> Void) {
+        finishPendingRender()
         let plan = plan
         guard let url = plan.url else {
             saveToFile()
@@ -222,11 +251,13 @@ final class DiagnosticReportModel {
     }
 
     func copyOnly() {
+        finishPendingRender()
         DiagnosticReportSubmission.copyToClipboard(previewText)
         note("Report copied to the clipboard.")
     }
 
     func saveToFile() {
+        finishPendingRender()
         let name = DiagnosticReportSubmission.suggestedFileName(request)
         let result = DiagnosticReportSubmission.save(previewText, suggestedName: name)
         if let error = result.error {
@@ -403,7 +434,7 @@ struct DiagnosticReportView: View {
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
                 .focused($focus, equals: .preview)
                 .accessibilityLabel("The report that will be shared")
-                .accessibilityHint("Read it, and change anything you don\u{2019}t want to share. This is the exact text that leaves your Mac.")
+                .accessibilityHint("Read it, and change anything you don\u{2019}t want to share. Apart from the title of the issue, this is the only text SimpleVPN shares.")
                 .onChange(of: model.previewText) { _, _ in model.markPreviewEdited() }
         }
         .padding(20)

@@ -245,6 +245,9 @@ struct SSHNetworkTunnelView: View {
                     labeledField(Self.specs["sshnet.key-exchange"], $draft.keyExchange,
                                  prompt: "curve25519-sha256,\u{2026}")
                 }
+                if VPNSecurityBadge.sshPrefersPostQuantum(draft.keyExchange) {
+                    VPNSecurityBadges(badges: [.pqcPreferred])
+                }
             }
 
             CollapsibleSettingsSection(group: .advanced, changedCount: advancedChangedCount) {

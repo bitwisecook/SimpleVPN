@@ -119,7 +119,7 @@ nonisolated final class SSHProbeSession: @unchecked Sendable {
     struct Handshake: Sendable {
         var fingerprint: String?
         var keyType: String?
-        var keyLength: Int
+        var rsaBits: Int
         var methods: [String: String]
     }
 
@@ -144,7 +144,7 @@ nonisolated final class SSHProbeSession: @unchecked Sendable {
                 cont.resume(returning: .success(Handshake(
                     fingerprint: s.hostKeyFingerprintSHA256,
                     keyType: s.hostKeyType,
-                    keyLength: s.hostKeyLength,
+                    rsaBits: s.hostKeyRSABits,
                     methods: s.negotiatedMethods)))
             }
         }

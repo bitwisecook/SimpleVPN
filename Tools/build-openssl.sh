@@ -34,6 +34,24 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 tar -xf "$TARBALL" -C "$WORK" --strip-components=1
 cd "$WORK"
+# Put the P-384 + ML-KEM-1024 hybrid in its own highest-priority TLS 1.3
+# group tuple. Keep the existing key shares and classical groups available.
+# A profile specifying its own TLS groups still supplies the complete list.
+python3 - <<'PYTHON'
+from pathlib import Path
+
+source = Path("ssl/t1_lib.c")
+text = source.read_text()
+original = '"?*X25519MLKEM768:?SecP256r1MLKEM768:?curveSM2MLKEM768 / "'
+if text.count(original) != 1:
+    raise SystemExit("Recheck the default TLS groups for the pinned OpenSSL release")
+text = text.replace(original, '"?SecP384r1MLKEM1024 / " ' + original)
+sigalgs = "    TLSEXT_SIGALG_mldsa65,\n    TLSEXT_SIGALG_mldsa87,"
+if text.count(sigalgs) != 1:
+    raise SystemExit("Recheck the default signature algorithms for the pinned OpenSSL release")
+text = text.replace(sigalgs, "    TLSEXT_SIGALG_mldsa87,\n    TLSEXT_SIGALG_mldsa65,")
+source.write_text(text)
+PYTHON
 ./Configure $macos_openssl_target --prefix="$PREFIX" --libdir=lib \
   no-shared no-module -mmacosx-version-min=26.0
 make -j"$(sysctl -n hw.ncpu)"

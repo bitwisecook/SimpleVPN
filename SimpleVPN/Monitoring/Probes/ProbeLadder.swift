@@ -205,6 +205,8 @@ nonisolated struct ProbeStepOutcome: Sendable, Equatable {
     /// A finding with security weight of its own (a changed host key, a
     /// certificate that doesn't chain) — surfaced prominently, not as a nit.
     var securityFinding: Bool
+    var keyStrengthAdvisories: [VPNKeyStrengthAdvisory] = []
+    var securityBadges: [VPNSecurityBadge] = []
 
     init(status: ProbeStepStatus, detail: String, evidence: [String] = [],
          remedy: UserFacingError? = nil, securityFinding: Bool = false) {
@@ -246,6 +248,8 @@ nonisolated struct ProbeStep: Identifiable, Sendable, Equatable {
     var evidence: [String] = []
     var remedy: UserFacingError?
     var securityFinding = false
+    var keyStrengthAdvisories: [VPNKeyStrengthAdvisory] = []
+    var securityBadges: [VPNSecurityBadge] = []
 
     /// A failure here means nothing after it can be judged, so the run stops.
     var blocking = true
@@ -282,6 +286,8 @@ nonisolated struct ProbeStep: Identifiable, Sendable, Equatable {
         evidence = outcome.evidence
         remedy = outcome.remedy
         securityFinding = outcome.securityFinding
+        keyStrengthAdvisories = outcome.keyStrengthAdvisories
+        securityBadges = outcome.securityBadges
         self.duration = duration
     }
 }

@@ -105,7 +105,7 @@ nonisolated enum LogHighlighter {
     /// Split and classify. Cheap — no token regexes here, so a 5000-line bundle can be
     /// prepared up front while the per-line colouring stays lazy.
     static func lines(_ text: String) -> [Line] {
-        text.split(separator: "\n", omittingEmptySubsequences: false)
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)   // CRLF too
             .enumerated()
             .map { index, raw in classify(String(raw), id: index) }
     }

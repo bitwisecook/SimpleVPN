@@ -29,7 +29,6 @@ struct ConnectionDetailView: View {   // was private — internal for the file s
     @Bindable var vpn: VPNController
     let profile: VPNController.Profile
     @Environment(ProfileEvaluator.self) private var evaluator
-    @Environment(PublicIPMonitor.self) private var publicIP
     @Environment(ReachabilityMonitor.self) var reach: ReachabilityMonitor?   // was private — internal for the file split
     @Environment(LinkStateMonitor.self) var link: LinkStateMonitor?   // was private — internal for the file split
     @Environment(ExtensionController.self) var ext: ExtensionController?   // was private — internal for the file split
@@ -609,11 +608,6 @@ struct ConnectionDetailView: View {   // was private — internal for the file s
         // switching Wi-Fi updates it without any view having to notice.
         .task(id: profile.id) { await netMemory.refresh() }
 
-        .task(id: UI.isActive(profile.status)) {
-            // "Appears from" flips when the tunnel comes up or goes away. Throughput
-            // is served by the shared app-wide store, so there's no per-view poller.
-            await publicIP.refresh()
-        }
         .task(id: isStalled) {
             // A live stall at the ~1400-byte boundary is the MTU-blackhole signal.
             // Size the path once so the Doctor can offer an exact mssfix.

@@ -7,6 +7,19 @@ with the agent. Keep SimpleVPN running. Interactive sign-in has a 150-second con
 watchdog and 120-second per-agent-operation deadline. Password/Keychain PEM remain
 transient start options. Kerberos and chained transports remain unavailable.
 
+**Flow handling was reworked in December 2026.** One serial queue owns the session AND every flow:
+a single `poll()` waits on the SSH socket, all the flows' socketpairs and the wake pipe
+(`waitForActivityWithTimeoutMs:watching:count:`). There is no pump queue: a parked read
+per flow exhausted GCD's pool at 90 flows. Channel opens are asked for with
+`beginDirectTCPIPToHost:` and collected by later turns of the loop, so an address that
+never answers delays only its own dial; one confirmed after its 15 s deadline is closed.
+A keepalive goes out every interval, and three intervals with no packet of any kind from
+the server end the session. Our socketpair ends are `O_NONBLOCK`, because Darwin ignores
+`MSG_DONTWAIT` on send. `Tools/SSHNetworkTunnel/check.py` proves all of this with the real
+engine and a real loopback `sshd`. Still open: the app's own SOCKS/`-L` engine
+(`SSHTunnelEngine`) opens channels blocking, so there one slow dial does stall the rest;
+`SSHChannelOpenDisciplineTests` marks it.
+
 The design history below predates this addition; its D4/agent-unavailable statements are
 superseded by `Shared/SSHAgentSigningBroker.swift` and `Docs/Drift.md` §16.
 

@@ -48,6 +48,9 @@ struct SignInSourcesSettings: View {
     /// Which vendor a "Configure…" click asked for, so the pane can put the
     /// keyboard on that vendor's switch rather than leaving it wherever it was.
     @FocusState private var focusedVendor: LocalVaultVendor?
+    /// Which path or address is being typed. Leaving it is what says the edit is
+    /// finished, and so that a password held for the OLD place can go.
+    @FocusState private var focusedField: String?
     /// Which "where it was found" lists are open. Per tool, so opening one doesn't
     /// open them all.
     @State private var expandedTools: Set<String> = []
@@ -159,6 +162,10 @@ struct SignInSourcesSettings: View {
             followRoute()
         }
         .onChange(of: router?.appSettingsGeneration ?? 0) { followRoute() }
+        .onChange(of: focusedField) { settleReplacedPlaces() }
+        .onDisappear { settleReplacedPlaces() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.willTerminateNotification)) { _ in settleReplacedPlaces() }
         .task { await sources.deepScan() }
         .alert("Add a \(addingTo?.instanceNoun ?? "vault")",
                isPresented: Binding(get: { addingTo != nil },
@@ -227,8 +234,16 @@ struct SignInSourcesSettings: View {
         removing = nil
         sources.refresh()
         AccessibilityAnnouncer.sayNow(
-            "Removed \(instance.name). SimpleVPN has forgotten where it was; the file itself is "
-            + "untouched.")
+            "Removed \(instance.name). SimpleVPN has forgotten where it was"
+            + (SourceInstanceSecrets.keyField(for: instance.vendor) == nil ? ""
+               : " and any password it was holding only for that")
+            + "; \(instance.vendor.instanceRemovalReassurance).")
+    }
+
+    /// An edit to where a vault is has finished: forget what was held for the place it
+    /// used to be, unless another vault is still there.
+    private func settleReplacedPlaces() {
+        settings.instanceStore.settleReplacedPlaces()
     }
 
     /// The removal warning, naming the VPNs that read this vault. Built from the
@@ -439,8 +454,8 @@ struct SignInSourcesSettings: View {
                         removing = chosen
                     }
                     .disabled(chosen == nil || editLock != nil)
-                    .help(editLock ?? "Forget where this \(vendor.instanceNoun) is. The file "
-                          + "itself is left as it is.")
+                    .help(editLock ?? "Forget where this \(vendor.instanceNoun) is \u{2014} "
+                          + "\(vendor.instanceRemovalReassurance).")
                     Spacer(minLength: 0)
                 }
                 .controlSize(.small)
@@ -1024,6 +1039,8 @@ struct SignInSourcesSettings: View {
                     // the visual grey placeholder cannot.
                     .accessibilityValue(shown.accessibilityValue)
                     .accessibilityIdentifier("creds-field-\(field.settingID)")
+                    .focused($focusedField, equals: field.settingID)
+                    .onSubmit { settleReplacedPlaces() }
             } label: {
                 EngineSettingLabel(spec: spec, value: shown.value)
             }
@@ -1090,7 +1107,10 @@ struct SignInSourcesSettings: View {
                                  : "That is already what this is set to"))
                         .accessibilityValue(shown.canResetToDetected ? ""
                             : "unavailable \u{2014} \(shown.detectedPath == nil ? "nothing was found" : "already set to it")")
-                    Button("Clear") { settings.setValue("", for: field, instance: instance) }
+                    Button("Clear") {
+                        settings.setValue("", for: field, instance: instance)
+                        settleReplacedPlaces()
+                    }
                         .disabled(!shown.isSet)
                         .help(shown.isSet
                               ? "Empty this field and let SimpleVPN decide"
@@ -1173,6 +1193,7 @@ struct SignInSourcesSettings: View {
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         settings.setValue(url.path, for: field, instance: instance)
+        settleReplacedPlaces()
         AccessibilityAnnouncer.sayNow("Chose \(url.lastPathComponent).")
     }
 

@@ -310,13 +310,17 @@ final class ProxyMediator {
 
     // MARK: - Status hooks
 
+    func forgetSession(_ id: String) {
+        withdraw(engine: id)
+        realizer.forget(id: id)
+    }
+
     func handleStatusChange(id: String, connected: Bool, disconnected: Bool) {
         if connected {
             reconcile()
             observeNow()
         } else if disconnected {
-            withdraw(engine: id)
-            realizer.forget(id: id)
+            forgetSession(id)
             reconcile()          // recompute + clear/reassign the system proxy
             observeNow()
         }

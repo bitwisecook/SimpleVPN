@@ -182,6 +182,11 @@ nonisolated enum CertificateImport {
         return normalizedPEM(pem)
     }
 
+    /// SHA-256 over a public key's external representation.
+    static func keyFingerprint(_ publicKey: Data) -> String {
+        Data(SHA256.hash(data: publicKey)).base64EncodedString()
+    }
+
     // MARK: PEM plumbing
 
     static func pemWrap(der: Data, label: String) -> String {
@@ -251,6 +256,13 @@ nonisolated struct CertificateSummary: Identifiable, Equatable {
     var isSelfSigned = false
     var serialHex = ""
     var sha256Fingerprint = ""
+    /// SHA-256 of the public key, in the form `PrivateKeySummary` uses, so a
+    /// certificate and the private key behind it name the same key.
+    var publicKeyFingerprint: String?
+
+    /// What "this key" means to a person: it survives the certificate being renewed
+    /// around it. Falls back to the certificate when macOS can't read the key.
+    var keyIdentity: String { publicKeyFingerprint ?? sha256Fingerprint }
 
     enum ExpiryState: Equatable {
         case ok(Date?)
@@ -283,7 +295,8 @@ nonisolated struct CertificateSummary: Identifiable, Equatable {
         // Structured fields via SecCertificateCopyValues.
         let wanted = [kSecOIDX509V1SubjectName, kSecOIDX509V1IssuerName,
                       kSecOIDX509V1ValidityNotBefore, kSecOIDX509V1ValidityNotAfter,
-                      kSecOIDSubjectAltName] as CFArray
+                      kSecOIDSubjectAltName, kSecOIDX509V1SubjectPublicKeyAlgorithm,
+                      kSecOIDX509V1SubjectPublicKey] as CFArray
         let values = SecCertificateCopyValues(certificate, wanted, nil) as? [CFString: [CFString: Any]] ?? [:]
 
         if let subject = Self.nameComponents(values[kSecOIDX509V1SubjectName]) {
@@ -313,6 +326,28 @@ nonisolated struct CertificateSummary: Identifiable, Equatable {
                 }
             }
         }
+
+        // Security can describe the certificate's algorithm even when it does
+        // not expose the public key through SecCertificateCopyKey.
+        if let section = values[kSecOIDX509V1SubjectPublicKeyAlgorithm],
+           let entries = section[kSecPropertyKeyValue] as? [[CFString: Any]],
+           let oid = entries.first?[kSecPropertyKeyValue] as? String {
+            switch oid {
+            case "1.3.101.112": (keyAlgorithm, keyBits) = ("Ed25519", 255)
+            case "1.3.101.113": (keyAlgorithm, keyBits) = ("Ed448", 448)
+            case "2.16.840.1.101.3.4.3.17": (keyAlgorithm, keyBits) = ("ML-DSA-44", nil)
+            case "2.16.840.1.101.3.4.3.18": (keyAlgorithm, keyBits) = ("ML-DSA-65", nil)
+            case "2.16.840.1.101.3.4.3.19": (keyAlgorithm, keyBits) = ("ML-DSA-87", nil)
+            default: break
+            }
+        }
+
+        // The certificate's own key bytes are the same encoding SecKey exports, and
+        // are there even for the ML-DSA keys SecCertificateCopyKey won't return.
+        let keyBytes = SecCertificateCopyKey(certificate)
+            .flatMap { SecKeyCopyExternalRepresentation($0, nil) as Data? }
+            ?? values[kSecOIDX509V1SubjectPublicKey]?[kSecPropertyKeyValue] as? Data
+        publicKeyFingerprint = keyBytes.map(CertificateImport.keyFingerprint)
 
         // Self-signed: normalized subject == normalized issuer.
         if let subj = SecCertificateCopyNormalizedSubjectSequence(certificate) as Data?,
@@ -354,6 +389,7 @@ nonisolated struct PrivateKeySummary: Equatable {
     var encrypted = false
     /// nil = couldn't check (encrypted key or no certificate).
     var matchesCertificate: Bool?
+    var publicKeyFingerprint: String?
 
     init(pem: String, certificatePEM: String?) {
         encrypted = pem.contains("ENCRYPTED PRIVATE KEY") || pem.contains("Proc-Type: 4,ENCRYPTED")
@@ -370,13 +406,15 @@ nonisolated struct PrivateKeySummary: Equatable {
             }
         }
 
-        if let certPEM = certificatePEM,
-           let cert = CertificateImport.certificates(inPEM: certPEM).first,
-           let certKey = SecCertificateCopyKey(cert),
-           let ours = SecKeyCopyPublicKey(key) {
-            let a = SecKeyCopyExternalRepresentation(ours, nil) as Data?
-            let b = SecKeyCopyExternalRepresentation(certKey, nil) as Data?
-            if let a, let b { matchesCertificate = (a == b) }
+        if let publicKey = SecKeyCopyPublicKey(key),
+           let publicBytes = SecKeyCopyExternalRepresentation(publicKey, nil) as Data? {
+            publicKeyFingerprint = CertificateImport.keyFingerprint(publicBytes)
+            if let certPEM = certificatePEM,
+               let cert = CertificateImport.certificates(inPEM: certPEM).first,
+               let certKey = SecCertificateCopyKey(cert),
+               let certBytes = SecKeyCopyExternalRepresentation(certKey, nil) as Data? {
+                matchesCertificate = publicBytes == certBytes
+            }
         }
     }
 

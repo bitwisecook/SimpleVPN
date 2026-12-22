@@ -209,6 +209,13 @@ nonisolated extension RoutingRule {
 }
 
 nonisolated enum RouteDestStore {
+    /// The destinations every OTHER VPN's enabled "over VPN" rules send into `target`.
+    static func routed(into target: String, by sources: [(id: String, rules: [RoutingRule])]) -> [RouteDest] {
+        sources.filter { $0.id != target }
+            .flatMap(\.rules)
+            .filter { $0.enabled && $0.action == .overVPN(profileID: target) }
+            .compactMap(\.routeDest)
+    }
     static func decode(from blob: Data?) -> [RouteDest] {
         guard let blob else { return [] }
         return (try? JSONDecoder().decode([RouteDest].self, from: blob)) ?? []

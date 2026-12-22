@@ -267,3 +267,48 @@ func TestErrorEnvelope(t *testing.T) {
 		t.Fatalf("ok envelope drifted: %s", b)
 	}
 }
+
+func TestSharingFirstNetworkNeedsReconnect(t *testing.T) {
+	var p prefsPatch
+	if err := json.Unmarshal([]byte(`{"acceptDNS":true,"advertiseRoutes":["192.168.7.0/24"]}`), &p); err != nil {
+		t.Fatal(err)
+	}
+
+	// Started without shared networks: nothing forwards, so nothing is advertised.
+	// The rest of the same edit still applies.
+	mp, needsReconnect, err := maskedPrefs(p, false)
+	if err != nil || !needsReconnect {
+		t.Fatalf("needsReconnect=%v err=%v", needsReconnect, err)
+	}
+	if mp.AdvertiseRoutesSet || len(mp.AdvertiseRoutes) != 0 {
+		t.Fatalf("advertised a network this session cannot forward: %v", mp.AdvertiseRoutes)
+	}
+	if !mp.CorpDNSSet || !mp.CorpDNS {
+		t.Fatal("the other fields must still apply live")
+	}
+
+	// Started with shared networks: a further one is live.
+	mp, needsReconnect, err = maskedPrefs(p, true)
+	if err != nil || needsReconnect || !mp.AdvertiseRoutesSet || len(mp.AdvertiseRoutes) != 1 {
+		t.Fatalf("forwarding session: %+v needsReconnect=%v err=%v", mp, needsReconnect, err)
+	}
+
+	// Withdrawing every network is always live.
+	none := []string{}
+	for _, forwards := range []bool{false, true} {
+		mp, needsReconnect, err = maskedPrefs(prefsPatch{AdvertiseRoutes: &none}, forwards)
+		if err != nil || needsReconnect || !mp.AdvertiseRoutesSet || len(mp.AdvertiseRoutes) != 0 {
+			t.Fatalf("withdraw (forwards=%v): %+v needsReconnect=%v err=%v", forwards, mp, needsReconnect, err)
+		}
+	}
+
+	bad := []string{"banana"}
+	if _, _, err := maskedPrefs(prefsPatch{AdvertiseRoutes: &bad}, false); err == nil {
+		t.Fatal("an invalid network must be refused, not deferred")
+	}
+
+	b, err := json.Marshal(okResponse{OK: true, NeedsReconnect: true})
+	if err != nil || string(b) != `{"ok":true,"needsReconnect":true}` {
+		t.Fatalf("reconnect envelope drifted: %s %v", b, err)
+	}
+}

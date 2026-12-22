@@ -56,10 +56,8 @@ enum WireGuardSettings {
         .init(id: "wg.allowed-ips", name: "Allowed IPs",
               summary: "Which destinations go through this peer. 0.0.0.0/0, ::/0 sends everything (full tunnel); specific subnets make it split.",
               group: .traffic, default: [String]()),
-        // A wg-quick file has no field for either of these two, which is exactly why
-        // they need one here: without a search list a short internal name never
-        // resolves over this kind, and without the carve-out a full tunnel takes the
-        // printer with it.
+        // A wg-quick file has no field for this one, which is exactly why it needs one
+        // here: without the carve-out a full tunnel takes the printer with it.
         .init(id: "wg.local-lan", name: "Allow local network access",
               summary: "Keep printers, file shares and other devices on the network you're on reachable while connected. Traffic to them leaves your Mac outside the tunnel. Default: off.",
               group: .traffic, default: false),

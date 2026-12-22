@@ -85,13 +85,14 @@ struct ProfileEvaluation: Equatable, Sendable {
 
 extension ProfileEvaluation {
     /// Scan for facts eval_config doesn't report: compression request, extra
-    /// HMAC key (tls-auth/tls-crypt), client certificate. Lines are trimmed with
-    /// .whitespacesAndNewlines so CRLF profiles scan identically to LF ones.
+    /// HMAC key (tls-auth/tls-crypt), client certificate. Split on
+    /// `isNewline` so CRLF profiles scan identically to LF ones: CRLF is ONE Character
+    /// in Swift, and splitting on "\n" leaves such a file as a single line.
     static func textFacts(in ovpn: String)
         -> (compression: Bool, tlsAuth: Bool, clientCert: Bool, pkcs11: [String]) {
         var compression = false, tlsAuth = false, clientCert = false
         var pkcs11: [String] = []
-        for rawLine in ovpn.split(separator: "\n", omittingEmptySubsequences: true) {
+        for rawLine in ovpn.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("#") || line.hasPrefix(";") { continue }
             // The whole `pkcs11-*` family: providers, id, id-management, pin-cache,

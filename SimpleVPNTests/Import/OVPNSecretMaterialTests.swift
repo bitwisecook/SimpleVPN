@@ -194,6 +194,14 @@ struct OVPNStoredProfileTests {
         #expect(twice.config == once.config)
     }
 
+    @Test func keyDirectionIgnoresCRLF() {
+        #expect(OVPNInline.keyDirection(in: "client\r\nkey-direction 1\r\nverb 3\r\n") == "1")
+        #expect(OVPNInline.keyDirection(in: "client\r\ntls-auth ta.key 0\r\n") == "0")
+        #expect(OVPNInline.directiveValue("reneg-sec", in: "client\r\nreneg-sec 0\r\n") == "0")
+        #expect(OVPNInline.tlsKeyMode(in: "client\r\ntls-auth ta.key 1\r\n") == "tls-auth")
+        #expect(OVPNInline.block("ca", in: "<ca>\r\nPEM\r\n</ca>\r\n") == "PEM")
+    }
+
     /// A CRLF file is the shape that broke `setBlock` once already.
     @Test func aCRLFProfileIsSplitToo() {
         let crlf = OVPNFixture.ovpn().replacingOccurrences(of: "\n", with: "\r\n")

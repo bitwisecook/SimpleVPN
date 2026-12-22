@@ -30,6 +30,7 @@
 
 import Foundation
 import Testing
+import os
 @testable import SimpleVPN
 
 // MARK: - Migration, from a fixture of what is really on disk today
@@ -908,5 +909,113 @@ struct SecondVPNReusesConnectionTests {
         #expect(warning.contains("GR Lab") && warning.contains("Office"))
         // …and reassures about the one thing somebody will worry about.
         #expect(warning.contains("signed in"))
+    }
+}
+
+// MARK: - A vault's secret goes when the vault does
+
+/// Over an in-memory keychain and a scratch defaults domain: nothing here can reach
+/// the keychain of whoever runs it.
+@MainActor
+struct VaultSecretLifetimeTests {
+
+    private final class FakeKeychain: Sendable {
+        let items = OSAllocatedUnfairLock(
+            initialState: [String: BiometricCredentialStore.ProtectedCredentials]())
+        var keychain: RememberedSecretKeychain {
+            RememberedSecretKeychain(
+                exists: { [items] account in items.withLock { $0[account] != nil } },
+                save: { [items] account, value in items.withLock { $0[account] = value } },
+                load: { [items] account, _ in
+                    guard let found = items.withLock({ $0[account] }) else { throw CocoaError(.fileNoSuchFile) }
+                    return found
+                },
+                delete: { [items] account in items.withLock { _ = $0.removeValue(forKey: account) } })
+        }
+        var count: Int { items.withLock { $0.count } }
+    }
+
+    private let keychain = FakeKeychain()
+    private let databases: KDBXMasterPasswordStore
+    private let servers: PassboltPassphraseStore
+    private let settings: SignInSourceSettingsStore
+
+    init() {
+        databases = KDBXMasterPasswordStore(keychain: keychain.keychain)
+        servers = PassboltPassphraseStore(keychain: keychain.keychain)
+        settings = SignInSourceSettingsStore(
+            store: UserDefaults(suiteName: "VaultSecretLifetimeTests.\(UUID().uuidString)")!,
+            vaultSecrets: SourceInstanceSecrets(databases: databases, servers: servers))
+    }
+
+    private func add(_ place: String, _ vendor: LocalVaultVendor) throws -> SourceInstance {
+        let added = try #require(settings.instanceStore.add(named: "", for: vendor))
+        try point(added, at: place)
+        return added
+    }
+
+    private func point(_ instance: SourceInstance, at place: String) throws {
+        let field = try #require(SourceInstanceSecrets.keyField(for: instance.vendor))
+        settings.setValue(place, for: field, instance: instance)
+    }
+
+    @Test func removingADatabaseForgetsItsPassword() throws {
+        let work = try add("/fixture/Work.kdbx", .keePassFile)
+        _ = try add("/fixture/Home.kdbx", .keePassFile)
+        try databases.remember(KDBXPassword("fixture"), database: "/fixture/Work.kdbx")
+        try databases.remember(KDBXPassword("fixture"), database: "/fixture/Home.kdbx")
+        settings.instanceStore.remove(work.id, for: .keePassFile)
+        #expect(!databases.isRemembered(database: "/fixture/Work.kdbx"))
+        #expect(!databases.isHeldForThisRun(database: "/fixture/Work.kdbx"))
+        #expect(databases.isRemembered(database: "/fixture/Home.kdbx"))
+        #expect(databases.isHeldForThisRun(database: "/fixture/Home.kdbx"))
+    }
+
+    @Test func aPasswordAnotherEntryStillUsesIsKept() throws {
+        let one = try add("/fixture/Work.kdbx", .keePassFile)
+        let two = try add("/fixture/Work.kdbx", .keePassFile)
+        try databases.remember(KDBXPassword("fixture"), database: "/fixture/Work.kdbx")
+        settings.instanceStore.remove(one.id, for: .keePassFile)
+        #expect(databases.isRemembered(database: "/fixture/Work.kdbx"))
+        settings.instanceStore.remove(two.id, for: .keePassFile)
+        #expect(!databases.isRemembered(database: "/fixture/Work.kdbx"))
+        #expect(keychain.count == 0)
+    }
+
+    /// One spelling per server, so the comparison has to use the store's own rule.
+    @Test func removingAServerForgetsItsPassphraseUnlessAnotherSpellingOfItRemains() throws {
+        let one = try add("https://passbolt.example.com/", .passbolt)
+        let two = try add("https://Passbolt.example.com", .passbolt)
+        try servers.remember(PassboltPassphrase("fixture"), server: "https://passbolt.example.com")
+        settings.instanceStore.remove(one.id, for: .passbolt)
+        #expect(servers.couldSupply(server: "https://passbolt.example.com"))
+        settings.instanceStore.remove(two.id, for: .passbolt)
+        #expect(!servers.couldSupply(server: "https://passbolt.example.com"))
+        #expect(keychain.count == 0)
+    }
+
+    /// The path field saves on every keystroke. Only a FINISHED edit forgets.
+    @Test func changingThePathForgetsTheOldPlaceOnceTheEditIsFinished() throws {
+        let work = try add("/fixture/Work.kdbx", .keePassFile)
+        try databases.remember(KDBXPassword("fixture"), database: "/fixture/Work.kdbx")
+        try point(work, at: "/fixture/Work.kdb")
+        #expect(databases.isRemembered(database: "/fixture/Work.kdbx"))
+
+        // Undone before leaving the field: nothing is lost.
+        try point(work, at: "/fixture/Work.kdbx")
+        settings.instanceStore.settleReplacedPlaces()
+        #expect(databases.isRemembered(database: "/fixture/Work.kdbx"))
+
+        try point(work, at: "/fixture/New.kdbx")
+        settings.instanceStore.settleReplacedPlaces()
+        #expect(!databases.isRemembered(database: "/fixture/Work.kdbx"))
+        #expect(!databases.isHeldForThisRun(database: "/fixture/Work.kdbx"))
+    }
+
+    @Test func theWarningSaysThePasswordGoesToo() {
+        #expect(SignInSourceSteps.removalWarning(vendor: .keePassFile, name: "Work", usedBy: [])
+            .contains("password"))
+        #expect(!SignInSourceSteps.removalWarning(vendor: .passwordStore, name: "Work", usedBy: [])
+            .contains("password it holds"))
     }
 }

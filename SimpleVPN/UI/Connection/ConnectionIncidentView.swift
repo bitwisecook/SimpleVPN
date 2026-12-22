@@ -327,7 +327,7 @@ struct ConnectionIncidentCard: View {
 
     // MARK: Category presentation
 
-    private struct Presentation {
+    struct Presentation {
         let symbol: String
         let color: Color
         let title: String
@@ -335,8 +335,10 @@ struct ConnectionIncidentCard: View {
         let advice: String
     }
 
-    private var presentation: Presentation {
-        switch incident.category {
+    private var presentation: Presentation { Self.presentation(for: incident.category) }
+
+    static func presentation(for category: IncidentCategory) -> Presentation {
+        switch category {
         case .auth:
             Presentation(symbol: "person.badge.key.fill", color: .orange,
                 title: "Sign-in Problem",
@@ -358,7 +360,7 @@ struct ConnectionIncidentCard: View {
                 explanation: "The server never replied.",
                 advice: "The server may be down, or this network may silently drop VPN traffic. Try another server if this VPN has one, or TCP on port 443.")
         case .tlsIdentity:
-            Presentation(symbol: "checkmark.seal.trianglebadge.exclamationmark.fill", color: .red,
+            Presentation(symbol: "exclamationmark.shield.fill", color: .red,
                 title: "Server Identity Problem",
                 explanation: "The server's certificate failed verification.",
                 advice: "This can mean a misconfigured or expired server — or something impersonating it. Contact the VPN's administrator; don't loosen certificate checks unless they tell you to.")

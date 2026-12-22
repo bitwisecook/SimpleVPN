@@ -8,6 +8,7 @@
 
 #import "OVPNProfileEvaluator.h"
 #import "SSHBridge.h"
+#import "SVPTunnelSettings.h"
 #import "ExceptionPreprocessor.h"
 
 // libproc socket enumeration (AppConnectionInspector): which processes hold

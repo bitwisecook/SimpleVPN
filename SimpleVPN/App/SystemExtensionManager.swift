@@ -11,8 +11,9 @@ import SystemExtensions
 import os
 
 /// Activates `com.bragi0.SimpleVPN.PacketTunnel` as a system extension.
-/// Delegate callbacks arrive on `.main` (we pass that queue), so touching
-/// `cont` from them is safe; marked @unchecked Sendable for that contract.
+/// Delegate callbacks arrive on `.main` (we pass that queue) and `activate()` is
+/// main-actor, so touching `waiters` from them is safe; marked @unchecked
+/// Sendable for that contract.
 final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, @unchecked Sendable {
 
     static let extensionIdentifier = "com.bragi0.SimpleVPN.PacketTunnel"
@@ -42,18 +43,49 @@ final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, 
         return "v\(v) (build \(b))"
     }
 
-    private var cont: CheckedContinuation<Void, Error>?
+    /// Everyone waiting for the ONE activation in progress. Approval can take
+    /// minutes, and a caller that is overwritten rather than queued never returns —
+    /// which leaves its VPN reserved, and "starting", until the app is relaunched.
+    private var waiters: [CheckedContinuation<Void, Error>] = []
+    /// The request whose failure is the answer. An earlier one that macOS reports
+    /// as superseded by it is not.
+    private var currentRequest: OSSystemExtensionRequest?
+    private var awaitingApproval = false
+    private let submit: (OSSystemExtensionRequest) -> Void
     /// Called (on main) when the system asks the user to approve in System Settings.
     var onNeedsApproval: (() -> Void)?
 
+    /// `submit` is replaceable so tests can drive the delegate without asking macOS.
+    init(submit: @escaping (OSSystemExtensionRequest) -> Void = {
+        OSSystemExtensionManager.shared.submitRequest($0)
+    }) {
+        self.submit = submit
+        super.init()
+    }
+
+    /// Single-flight: every caller gets the result of the activation in progress.
+    /// While it waits for approval, calling again also resubmits it, so that an
+    /// explicit "Allow…" can bring macOS's prompt back.
+    @MainActor
     func activate() async throws {
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            cont = c
+            waiters.append(c)
+            guard currentRequest == nil || awaitingApproval else { return }
             let req = OSSystemExtensionRequest.activationRequest(
                 forExtensionWithIdentifier: Self.extensionIdentifier, queue: .main)
             req.delegate = self
-            OSSystemExtensionManager.shared.submitRequest(req)
+            currentRequest = req
+            awaitingApproval = false
+            submit(req)
         }
+    }
+
+    private func finish(_ result: Result<Void, Error>) {
+        let finished = waiters
+        waiters = []
+        currentRequest = nil
+        awaitingApproval = false
+        for waiter in finished { waiter.resume(with: result) }
     }
 
     // MARK: OSSystemExtensionRequestDelegate (on .main)
@@ -66,6 +98,8 @@ final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, 
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
         Self.log.log("system extension needs user approval")
+        guard request === currentRequest else { return }
+        awaitingApproval = true
         onNeedsApproval?()
     }
 
@@ -73,12 +107,15 @@ final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, 
                  didFinishWithResult result: OSSystemExtensionRequest.Result) {
         // result 0 = completed, 1 = will complete after reboot
         Self.log.log("system extension activated: result=\(result.rawValue) bundled=\(Self.bundledExtensionVersion, privacy: .public)")
-        cont?.resume(); cont = nil
+        // Any of our requests succeeding means the extension is active.
+        finish(.success(()))
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         Self.log.error("system extension failed: \(error.localizedDescription, privacy: .public)")
-        cont?.resume(throwing: error); cont = nil
+        // A request we replaced ends as "superseded". Its replacement has the answer.
+        guard request === currentRequest else { return }
+        finish(.failure(error))
     }
 
     // MARK: One-shot requests for the ExtensionDoctor (properties, deactivation)
@@ -115,8 +152,8 @@ final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, 
     }
 
     /// One-shot driver for the delegate flows above. Separate from the shared
-    /// manager because that keeps a single activation continuation — a doctor
-    /// probe mid-activation must not clobber it. Same thread contract as the
+    /// manager because that tracks one activation and its waiters — a doctor
+    /// probe mid-activation must not disturb it. Same thread contract as the
     /// manager: callbacks on `.main`, hence the @unchecked Sendable.
     private final class OneShotRequest: NSObject, OSSystemExtensionRequestDelegate, @unchecked Sendable {
         var requiresEnabledProvider = false

@@ -53,6 +53,8 @@
 //	              "exitNode":"…","exitNodeAllowLANAccess":bool,
 //	              "advertiseRoutes":[…]} — every field optional; only the
 //	  present ones are applied (mirrors ipn.MaskedPrefs).
+//	  {"ok":true,"needsReconnect":true} when advertiseRoutes was left out
+//	  because this session started without subnet forwarding; the rest applied.
 //
 //	TSPacketIn(bytes, len) -> int   flow→engine; 1 = queued, 0 = dropped
 //	  (queue full, engine stopped, or a bad length). Never blocks.
@@ -166,8 +168,10 @@ type shimError struct {
 }
 
 type okResponse struct {
-	OK    bool       `json:"ok,omitempty"`
-	Error *shimError `json:"error,omitempty"`
+	OK bool `json:"ok,omitempty"`
+	// NeedsReconnect: accepted, but part of the change waits for the next TSStart.
+	NeedsReconnect bool       `json:"needsReconnect,omitempty"`
+	Error          *shimError `json:"error,omitempty"`
 }
 
 // tunnelConfig is the netmapChanged payload: everything Swift needs to build
@@ -455,8 +459,11 @@ type engineState struct {
 	netMon     *netmon.Monitor
 	dialer     *tsdial.Dialer
 	netstack   *netstack.Impl
-	cancel     context.CancelFunc
-	watchWG    sync.WaitGroup
+	// forwardsSubnets is fixed at start: netstack and tsd.System read their
+	// subnet switches without synchronisation once packets flow.
+	forwardsSubnets bool
+	cancel          context.CancelFunc
+	watchWG         sync.WaitGroup
 
 	// lastConfig is the most recent router+DNS config, kept so TSStatus can
 	// report what the tunnel is actually configured with even between
@@ -708,7 +715,8 @@ func buildEngineWithCallbacks(cfg startConfig, controlURL string, advRoutes []ne
 		return nil, startError{"engine", fmt.Errorf("netstack: %w", err)}
 	}
 	ns.ProcessLocalIPs = false // the real TUN carries our own addresses
-	ns.ProcessSubnets = len(advRoutes) > 0
+	st.forwardsSubnets = len(advRoutes) > 0
+	ns.ProcessSubnets = st.forwardsSubnets
 	ns.CheckLocalTransportEndpoints = true
 	st.netstack = ns
 	sys.Set(ns)
@@ -720,7 +728,7 @@ func buildEngineWithCallbacks(cfg startConfig, controlURL string, advRoutes []ne
 		eng.Close()
 		netMon.Close()
 	}
-	sys.NetstackRouter.Set(len(advRoutes) > 0)
+	sys.NetstackRouter.Set(st.forwardsSubnets)
 	sys.Tun.Get().Start()
 
 	stateFile := filepath.Join(cfg.StateDir, "tailscaled.state")
@@ -1024,8 +1032,24 @@ func tsUpdateStatePrefs(st *engineState, patchJSON *C.char) *C.char {
 	if err := json.Unmarshal([]byte(C.GoString(patchJSON)), &p); err != nil {
 		return fail("badRequest", "prefs are not valid JSON: %v", err)
 	}
+	mp, needsReconnect, err := maskedPrefs(p, st.forwardsSubnets)
+	if err != nil {
+		return fail("badRequest", "%v", err)
+	}
+	if _, err := st.lb.EditPrefs(mp); err != nil {
+		return fail("backend", "%v", err)
+	}
+	return cJSON(okResponse{OK: true, NeedsReconnect: needsReconnect})
+}
 
-	mp := &ipn.MaskedPrefs{}
+// maskedPrefs turns a patch into the edit a running session can honour.
+//
+// A session that started with nothing to share does not forward for other nodes, and
+// that cannot be switched on under a live netstack. Advertising a route from it would
+// make this Mac a black hole for a network its peers may reach another way, so the
+// routes are left out of the edit and the caller is told a reconnect is needed.
+func maskedPrefs(p prefsPatch, forwardsSubnets bool) (mp *ipn.MaskedPrefs, needsReconnect bool, err error) {
+	mp = &ipn.MaskedPrefs{}
 	if p.AcceptRoutes != nil {
 		mp.RouteAll = *p.AcceptRoutes
 		mp.RouteAllSet = true
@@ -1041,10 +1065,14 @@ func tsUpdateStatePrefs(st *engineState, patchJSON *C.char) *C.char {
 	if p.AdvertiseRoutes != nil {
 		routes, err := parseRoutes(*p.AdvertiseRoutes)
 		if err != nil {
-			return fail("badRequest", "%v", err)
+			return nil, false, err
 		}
-		mp.AdvertiseRoutes = routes
-		mp.AdvertiseRoutesSet = true
+		if len(routes) > 0 && !forwardsSubnets {
+			needsReconnect = true
+		} else {
+			mp.AdvertiseRoutes = routes
+			mp.AdvertiseRoutesSet = true
+		}
 	}
 	if p.UseExitNode != nil || p.ExitNode != nil {
 		use := true
@@ -1059,10 +1087,7 @@ func tsUpdateStatePrefs(st *engineState, patchJSON *C.char) *C.char {
 		mp.ExitNodeIDSet = true
 		mp.ExitNodeIPSet = true
 	}
-	if _, err := st.lb.EditPrefs(mp); err != nil {
-		return fail("backend", "%v", err)
-	}
-	return cJSON(okResponse{OK: true})
+	return mp, needsReconnect, nil
 }
 
 // ---- Stop -------------------------------------------------------------------

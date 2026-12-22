@@ -14,8 +14,8 @@ options:
 # change the explicitly selected universal architectures).
 # Bump this to match the Xcode in use (27.1 → 2710) whenever that changes.
 attributes:
-  LastUpgradeCheck: "2720"
-  LastSwiftUpdateCheck: "2720"
+  LastUpgradeCheck: "2730"
+  LastSwiftUpdateCheck: "2730"
 
 # Sparkle: the app updater (feeds off the GitHub-release DMG via an appcast that
 # the release workflow generates and signs). Pinned exactly, same policy as the
@@ -26,7 +26,7 @@ packages:
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     # Keep the release workflow's appcast tools at this same version.
-    exactVersion: 2.10.1
+    exactVersion: 2.11.0
 
 # Shared build settings. Developer ID manual signing (system extension requires it).
 settings:
@@ -40,7 +40,7 @@ settings:
     SWIFT_VERSION: "6.0"                       # Swift 6 language mode = complete/strict concurrency
     SWIFT_APPROACHABLE_CONCURRENCY: YES
     SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
-    MARKETING_VERSION: "0.12"
+    MARKETING_VERSION: "0.13"
     # Kept in lockstep with the committed BUILDNUMBER by the BuildNumber
     # dependency below. Xcode resolves this default before that dependency
     # runs, so the two product targets stamp the newly allocated value into

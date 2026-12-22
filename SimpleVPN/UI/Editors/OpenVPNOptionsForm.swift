@@ -33,6 +33,7 @@ struct OpenVPNOptionsForm: View {
     @Binding var proxyPassword: String
     @Binding var privateKeyPassword: String
     let evaluation: ProfileEvaluation?
+    let ovpn: String
 
     @Environment(PolicyStore.self) private var policyStore
     /// The search model is the HOST's (EditVPNView), not this form's: its catalog
@@ -254,6 +255,10 @@ struct OpenVPNOptionsForm: View {
 
     @ViewBuilder private var securitySection: some View {
         CollapsibleSettingsSection(group: .security, draft: draft) {
+            if OVPNInline.directiveValue("tls-groups", in: ovpn) == nil,
+               OVPNInline.directiveValue("tls-version-max", in: ovpn) == nil {
+                VPNSecurityBadges(badges: [.pqcPreferred])
+            }
             SettingRow(id: "openvpn.tls-version-min", draft: $draft, context: context) {
                 SettingPicker(selection: $draft.tlsVersionMin) {
                     Text("Default").tag(OpenVPNOverrides.TLSVersionMin?.none)
