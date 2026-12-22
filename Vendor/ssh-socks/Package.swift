@@ -8,6 +8,6 @@ let package = Package(
     name: "SSHProxyCodec",
     platforms: [.macOS(.v14)],
     products: [.library(name: "SSHProxyCodec", targets: ["SSHProxyCodec"])],
-    dependencies: [.package(url: "https://github.com/apple/swift-nio.git", exact: "2.106.0")],
+    dependencies: [.package(url: "https://github.com/apple/swift-nio.git", exact: "2.106.1")],
     targets: [.target(name: "SSHProxyCodec", dependencies: [.product(name: "NIOCore", package: "swift-nio")])]
 )

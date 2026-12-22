@@ -36,7 +36,7 @@ jobs:
         id: xc
         run: |
           set -euo pipefail
-          sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer
+          sudo xcode-select --switch /Applications/Xcode_27.3.app/Contents/Developer
           bash Tools/check-xcode-toolchain.sh
           echo "version=$(xcodebuild -version | awk '/^Xcode/{print $2}')" >> "$GITHUB_OUTPUT"
 

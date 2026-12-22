@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha512"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -138,6 +139,30 @@ func normalizeInviteSecret(value string) (string, error) {
 	return strings.ToLower(value), nil
 }
 
+const maxAPIResponseBytes = 1 << 20
+
+var (
+	// Session tokens travel in the query string, so a redirect is never followed.
+	teleportHTTPClient = &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	errAPIResponseTooLarge = errors.New("API response exceeds 1 MiB")
+)
+
+func readAPIResponse(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxAPIResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAPIResponseBytes {
+		return nil, errAPIResponseTooLarge
+	}
+	return data, nil
+}
+
 func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse, error) {
 	started := time.Now()
 	appLog.Debug("API request", "method", http.MethodGet, "path", "/metadata")
@@ -148,8 +173,7 @@ func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse,
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := teleportHTTPClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("api GET /metadata request canceled: %w", ctxErr)
@@ -158,11 +182,11 @@ func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse,
 	}
 	defer resp.Body.Close()
 	appLog.Debug("API response", "method", http.MethodGet, "path", "/metadata", "status", resp.StatusCode, "duration", time.Since(started).Round(time.Millisecond))
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	data, err := readAPIResponse(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("api GET /metadata: %s (reading response body: %w)", resp.Status, err)
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		debugAPIErrorResponse(appLog, http.MethodGet, "/metadata", data, token)
 		return nil, fmt.Errorf("api GET /metadata: %s (response body omitted)", resp.Status)
 	}
@@ -176,6 +200,7 @@ func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse,
 // StatusCode is 0 for a network-level failure with no response.
 type apiError struct {
 	StatusCode int
+	permanent  bool
 	err        error
 }
 
@@ -183,7 +208,7 @@ func (e *apiError) Error() string { return e.err.Error() }
 func (e *apiError) Unwrap() error { return e.err }
 
 func (e *apiError) transient() bool {
-	return e.StatusCode == 0 || e.StatusCode >= 500 || e.StatusCode == http.StatusTooManyRequests
+	return !e.permanent && (e.StatusCode == 0 || e.StatusCode >= 500 || e.StatusCode == http.StatusTooManyRequests)
 }
 
 func isTransientAPIError(err error) bool {
@@ -223,18 +248,28 @@ func apiRequestContext(ctx context.Context, baseURL, method, path, token string,
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := teleportHTTPClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, &apiError{err: fmt.Errorf("api %s %s request canceled: %w", method, path, ctxErr)}
 		}
-		return nil, &apiError{err: fmt.Errorf("api %s %s request failed: %s", method, path, redactAPIError(err, token))}
+		var certErr *tls.CertificateVerificationError
+		return nil, &apiError{
+			permanent: errors.As(err, &certErr),
+			err:       fmt.Errorf("api %s %s request failed: %s", method, path, redactAPIError(err, token)),
+		}
 	}
 	defer resp.Body.Close()
 	appLog.Debug("API response", "method", method, "path", path, "status", resp.StatusCode, "duration", time.Since(started).Round(time.Millisecond))
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if resp.StatusCode >= 400 {
+	data, err := readAPIResponse(resp.Body)
+	if err != nil {
+		status := resp.StatusCode
+		if status >= 200 && status < 300 && !errors.Is(err, errAPIResponseTooLarge) {
+			status = 0 // An interrupted successful response is a transport failure.
+		}
+		return nil, &apiError{StatusCode: status, err: fmt.Errorf("api %s %s: %s (reading response body: %w)", method, path, resp.Status, err)}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		knownSecrets := append([]string{token}, collectSensitiveStrings(reqBody)...)
 		debugAPIErrorResponse(appLog, method, path, data, knownSecrets...)
 		return nil, &apiError{StatusCode: resp.StatusCode, err: fmt.Errorf("api %s %s: %s (response body omitted)", method, path, resp.Status)}
@@ -288,6 +323,24 @@ func pollForResponseWithContext(ctx context.Context, request func(method, path, 
 		}
 	}
 	return nil, nil
+}
+
+// pollNegotiationResponse releases a submitted request however the poll ends,
+// unless the caller has already given up.
+func pollNegotiationResponse(ctx context.Context, request requestFunc, token, requestID, want string, interval time.Duration, maxTries int) (*apiResponse, error) {
+	if requestID == "" {
+		return nil, errors.New("negotiation response missing request ID")
+	}
+	defer func() {
+		if ctx.Err() == nil {
+			_, _ = request(http.MethodDelete, "/"+requestID, token, nil)
+		}
+	}()
+	response, err := pollForResponseWithContext(ctx, request, token, requestID, want, interval, maxTries)
+	if err == nil && response == nil {
+		return nil, fmt.Errorf("timed out waiting for %s", want)
+	}
+	return response, err
 }
 
 func waitForContext(ctx context.Context, duration time.Duration) bool {

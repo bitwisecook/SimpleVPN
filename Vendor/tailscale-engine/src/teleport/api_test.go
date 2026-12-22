@@ -274,3 +274,66 @@ func TestNormalizeInviteSecret(t *testing.T) {
 		}
 	}
 }
+
+func TestAPIRequestRejectsRedirectWithoutFollowingIt(t *testing.T) {
+	followed := false
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { followed = true }))
+	defer target.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	_, err := apiRequestContext(context.Background(), server.URL, http.MethodPost, "/", "session-token", map[string]string{"secret": "s"})
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("redirect error = %v, want *apiError with status 307", err)
+	}
+	if followed {
+		t.Fatal("redirect was followed")
+	}
+}
+
+func TestAPIRequestRejectsOversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat(" ", maxAPIResponseBytes+1)))
+	}))
+	defer server.Close()
+
+	_, err := apiRequestContext(context.Background(), server.URL, http.MethodGet, "/", "", nil)
+	if !errors.Is(err, errAPIResponseTooLarge) || isTransientAPIError(err) {
+		t.Fatalf("oversized response error = %v, want permanent errAPIResponseTooLarge", err)
+	}
+}
+
+func TestAPIRequestCertificateFailureIsPermanent(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+
+	_, err := apiRequestContext(context.Background(), server.URL, http.MethodGet, "/", "", nil)
+	if err == nil || isTransientAPIError(err) {
+		t.Fatalf("certificate error = %v, want a permanent failure", err)
+	}
+}
+
+func TestPollNegotiationResponseReleasesTheRequest(t *testing.T) {
+	for name, pollErr := range map[string]error{"timeout": nil, "failure": &apiError{StatusCode: 400, err: errors.New("rejected")}} {
+		deleted := 0
+		request := func(method, path, _ string, _ interface{}) (*apiResponse, error) {
+			if method == http.MethodDelete && path == "/id" {
+				deleted++
+				return &apiResponse{}, nil
+			}
+			return &apiResponse{}, pollErr
+		}
+		if _, err := pollNegotiationResponse(context.Background(), request, "token", "id", "WANT", time.Millisecond, 2); err == nil {
+			t.Fatalf("%s: expected an error", name)
+		}
+		if deleted != 1 {
+			t.Fatalf("%s: request released %d times, want 1", name, deleted)
+		}
+	}
+	if _, err := pollNegotiationResponse(context.Background(), nil, "token", "", "WANT", time.Millisecond, 1); err == nil {
+		t.Fatal("accepted a response without a request ID")
+	}
+}

@@ -7,7 +7,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [profile.release]
 strip = "debuginfo"

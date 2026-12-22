@@ -291,7 +291,7 @@ The native engine scripts each statically bundle OpenSSL, so their `OPENSSL_PIN`
 values must agree. The proxy module is folded into the Tailscale archive, so its
 gVisor requirement and `build-proxy-engine.sh` must match the version selected by
 the Tailscale module. Sparkle's package version in `project.yml` and the release
-workflow's appcast tools must agree too; both now use 2.10.1.
+workflow's appcast tools must agree too; both now use 2.11.0.
 
 **Compatibility boundary (2026-10-28):** Tailscale 1.104.4 and its selected
 WireGuard revision `417aef361226` use slab-based `tun.Device.Read` and
@@ -389,6 +389,17 @@ the new API. OpenVPN uses `bf2607317d0f45658a51781e8d8ee21abe85f1ba`;
 strongSwan 6.2.0 retains the local packet-flow and L2TP patches.
 SwiftNIO uses 2.106.0. RoutingLSP's offline crates include serde 1.0.230
 and memchr 2.8.4, keeping the Rust 1.85 minimum.
+
+**Dependency refresh (2026-12-22):** Tailscale moves to 1.106.7, which keeps
+WireGuard revision `5d2f71d36889`; golang.org/x/crypto to 0.62.0 with the other
+direct and indirect Go requirements. gVisor stays at `820ace4e285a`: with the
+newer `@go` head both `tailscale.com/wgengine/netstack` 1.106.7 and the proxy
+engine fail to compile against the netip migration. OpenVPN core uses
+`736792f13868fe0a387c98f531a965e16ff4f173` with Asio 1.40.0, libcbor is 0.15.2,
+Sparkle 2.11.0, SwiftNIO 2.106.1 (SOCKS sources identical to Extras 1.35.6) and
+RoutingLSP's serde_json 1.0.157. The Teleport package takes upstream's redirect,
+response-size, certificate-failure and request-release fixes. CI selects Xcode
+27.3; SDK 27.2 remains the minimum.
 
 **Verdict: KEEP SEPARATE — each engine builds independently, with coordinated
 pins.** Verify all engine archives whenever a shared dependency changes.
@@ -688,7 +699,7 @@ The Rust editor tree preserves source ranges for partially written programs. The
 
 ## Proxy protocol ownership
 
-The local dynamic SSH listener decodes SOCKS5 with Apple NIOSOCKS from swift-nio-extras 1.35.3 and NIOCore 2.105.1. The packet-tunnel Go service uses SagerNet sing 0.9.6 for its upstream SOCKS5 messages and datagram addresses. The service uses the Go HTTP library for CONNECT and crypto/tls with system trust for HTTPS proxies. Each library executes in its existing process and language runtime. The upstream UDP association binds the expected address and port to the guest flow. Web proxy modes carry TCP and can forward DNS over TCP.
+The local dynamic SSH listener decodes SOCKS5 with Apple NIOSOCKS from swift-nio-extras 1.35.6 and NIOCore 2.106.1. The packet-tunnel Go service uses SagerNet sing 0.9.6 for its upstream SOCKS5 messages and datagram addresses. The service uses the Go HTTP library for CONNECT and crypto/tls with system trust for HTTPS proxies. Each library executes in its existing process and language runtime. The upstream UDP association binds the expected address and port to the guest flow. Web proxy modes carry TCP and can forward DNS over TCP.
 
 
 ### SSH tunnel-device ownership
@@ -706,3 +717,12 @@ The saved legacy SSH tunnel-device mode remains readable. The manager and
 readiness check refuse connection consistently. The separate SSH Network Tunnel
 kind carries routed TCP via authenticated `direct-tcpip` channels.
 `SSHSettingDescriptorTests` checks that the legacy mode cannot produce a command.
+
+
+## VPN key exchange and key strength
+
+The built-in IKEv2 provider offers P-384 with ML-KEM-1024 and AES-256-GCM. The shared OpenSSL build offers that hybrid first in TLS 1.3 and prefers ML-DSA-87 for TLS peer authentication. OpenVPN and OpenConnect use this build. The embedded OpenConnect HTTPS transport defaults to TLS 1.2 or later. libssh offers its P-384 hybrid first for built-in SSH. Supervised reverse forwarding uses the bundled OpenSSH 10.6p2, which prefers the ML-KEM-768 hybrid and accepts ML-DSA-44/Ed25519 certificate signatures. The other SSH subprocess and jump-host paths use the system client and its policy. A gateway has to select a compatible offer. TLS version limits and explicit group lists in imported profiles still apply.
+
+System Settings owns the policy for installed Apple VPN profiles. IKEv1 and L2TP use their legacy exchanges. WireGuard and the WireGuard data path in Tailscale fix Curve25519 in the protocol. Ordinary WireGuard peers can add a shared symmetric key provisioned by the administrator. Third-party executables use their own crypto policies.
+
+The app shows key-strength advisories for visible certificate and key material in OpenVPN profiles, for certificates and SSH host keys exposed by the connection checks, and for visible WireGuard and IKEv2 key settings. The providers' live telemetry currently exposes no peer certificate or SSH host key inventory to the app. The same advisory thresholds and dismissal identity apply wherever the app can inspect a key: the identity is the SHA-256 of the public key (`CertificateSummary.keyIdentity`), falling back to the certificate fingerprint only when the key can't be read, so a dismissal survives renewal and holds on both surfaces. Configuration badges identify preferences. Connection checks show the negotiated SSH key exchange and the cipher they observed; the TLS check labels its cipher "(this check)" because that connection is not the VPN engine's. The public TLS probe exposes its cipher and certificate chain, while the key exchange group is unavailable through its Network.framework metadata.

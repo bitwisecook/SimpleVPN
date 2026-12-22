@@ -20,19 +20,14 @@ func fetchICEConfiguration(ctx context.Context, sessionToken, sessionSecret stri
 		return nil, err
 	}
 
-	poll, err := pollForResponseWithContext(ctx, request, sessionToken, iceReq.TeleportRequestID, "ICE_CONFIGURATION", responsePollInterval, 100)
+	poll, err := pollNegotiationResponse(ctx, request, sessionToken, iceReq.TeleportRequestID, "ICE_CONFIGURATION", responsePollInterval, 100)
 	if err != nil {
 		return nil, err
 	}
-	var ice []iceServer
-	if poll != nil {
-		ice = poll.IceConfiguration
+	if len(poll.IceConfiguration) == 0 {
+		return nil, errors.New("ICE_CONFIGURATION response contained no ICE servers")
 	}
-	if len(ice) == 0 {
-		return nil, errors.New("timed out waiting for ICE_CONFIGURATION")
-	}
-	_, _ = request("DELETE", "/"+iceReq.TeleportRequestID, sessionToken, nil)
-	return ice, nil
+	return poll.IceConfiguration, nil
 }
 
 // gatherLocalCandidates collects interface and server-reflexive candidates
@@ -84,15 +79,7 @@ func connectAndAwaitResponse(ctx context.Context, session sessionResult, name, p
 		return nil, err
 	}
 
-	connResp, err := pollForResponseWithContext(ctx, request, session.Token, connectReq.TeleportRequestID, "CONNECT_RESPONSE", responsePollInterval, 200)
-	if err != nil {
-		return nil, err
-	}
-	if connResp == nil {
-		return nil, errors.New("timed out waiting for CONNECT_RESPONSE")
-	}
-	_, _ = request("DELETE", "/"+connectReq.TeleportRequestID, session.Token, nil)
-	return connResp, nil
+	return pollNegotiationResponse(ctx, request, session.Token, connectReq.TeleportRequestID, "CONNECT_RESPONSE", responsePollInterval, 200)
 }
 
 // negotiateEndpoint determines which candidate address to use as the
